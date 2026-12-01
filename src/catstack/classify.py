@@ -207,6 +207,7 @@ def classify(
     saturation_seed: int = 20261116,
     saturation_workers: int = 1,
     saturation_keep_draws: bool = False,
+    saturation_batch_dir: Optional[str] = None,
     prompt_tune: Union[bool, int] = False,
     tune_iterations: int = 3,
     tune_ui: str = "browser",
@@ -281,6 +282,10 @@ def classify(
         saturation_keep_draws (bool): Add a saturation_detail column with every
             draw's 0/1 codes, as JSON {"v03_o07_r00": "0100...", ...} in original
             category order (null for an unusable draw). Default False.
+        saturation_batch_dir (str): With saturation=True and batch_mode=True, a
+            folder for the batch jobs' state (their ids and results), so a stopped
+            run re-attaches to its batches instead of sending them again. Each set
+            of requests needs its own folder. Default None (state kept in memory).
         step_back_prompt (bool): Enable step-back prompting.
         context_prompt (bool): Add expert context to prompts.
         thinking_budget (int): A single token-count reasoning knob, translated
@@ -308,6 +313,10 @@ def classify(
             Providers without batch API (HuggingFace, Perplexity, Ollama) fall back to
             synchronous calls and are merged in with the batch results.
             Incompatible with: PDF/image input, progress_callback.
+            With saturation=True (Anthropic, one model only): every draw's first
+            request goes out as Message Batches jobs, and the saturation loop then
+            uses those replies; JSON re-asks and requests the batch lost are sent
+            live. See _saturation_batch.py.
             Large qualifying synchronous runs (>= ~500 estimated API calls)
             print a one-line tip suggesting batch_mode=True.
         batch_poll_interval (float): Seconds between batch job status checks. Default 30.
@@ -518,7 +527,6 @@ def classify(
     # =========================================================================
     if saturation:
         _sat_conflicts = [name for name, on in (
-            ("batch_mode", batch_mode),
             ("chain_of_thought", chain_of_thought),
             ("chain_of_verification", chain_of_verification),
             ("step_back_prompt", step_back_prompt),
@@ -1037,6 +1045,20 @@ def classify(
     # The ensemble batch path already runs such models synchronously; a single
     # model used to raise instead, so one call site could not switch providers
     # without also switching batch_mode. Fall back the same way, and say so.
+    # Saturation in batch mode runs through classify_ensemble with a batch
+    # prefetch of the draws (see _saturation_batch.py), not the batch path below.
+    saturation_batch = bool(saturation and batch_mode)
+    if saturation_batch:
+        if len(models) != 1:
+            raise ValueError("saturation=True with batch_mode=True supports one model only")
+        _sat_provider = _resolve_model_provider(models[0])
+        if _sat_provider != "anthropic":
+            raise ValueError("saturation=True with batch_mode=True supports Anthropic models only "
+                             f"(Message Batches); got provider '{_sat_provider}'")
+        batch_mode = False
+    elif saturation_batch_dir is not None:
+        raise ValueError("saturation_batch_dir needs saturation=True and batch_mode=True")
+
     if batch_mode and len(models) == 1:
         from ._batch import UNSUPPORTED_BATCH_PROVIDERS as _NO_BATCH
         _provider = _resolve_model_provider(models[0])
@@ -1242,6 +1264,9 @@ def classify(
         saturation_seed=saturation_seed,
         saturation_workers=saturation_workers,
         saturation_keep_draws=saturation_keep_draws,
+        **({"saturation_batch": True, "saturation_batch_dir": saturation_batch_dir,
+            "batch_poll_interval": batch_poll_interval, "batch_timeout": batch_timeout}
+           if saturation_batch else {}),
         **({"test": True} if test else {}),
     )
     return _maybe_apply_embeddings(result)

@@ -19,6 +19,13 @@ is not re-sent here: it already had the JSON re-asks, and at temperature 0 the
 same prompt gives the same reply. Rows left with fewer usable draws than variants
 are reported at the end of the run.
 
+Batch mode (classify(saturation=True, batch_mode=True), Anthropic only): every
+draw's first request is sent ahead of time as a Message Batches job (see
+_saturation_batch.py) and its reply kept in a ReplyCache keyed by the exact
+request payload. The draws then run as above, but a draw whose request is in the
+cache takes the batch reply instead of calling the API; anything else (a JSON
+re-ask, a request the batch lost) is sent live as before.
+
 A majority label is also formed, only so the row passes through the usual
 consensus / retry machinery (it is not in the output):
   multi-label   category k is 1 when more than half of the usable draws code it 1;
@@ -27,10 +34,13 @@ consensus / retry machinery (it is not in the output):
                 if it is among the tied, else to the lowest-numbered tied category.
 """
 
+import hashlib
 import json
 import math
 import random
+import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from ._utils import classification_codes
@@ -162,14 +172,62 @@ _THINKING_PROVIDERS = ("google", "openai", "anthropic", "huggingface",
                        "huggingface-together", "ollama")
 
 
+def draw_thinking_budget(provider, thinking_budget):
+    """The thinking budget a draw sends: none for providers whose client takes no budget."""
+    return thinking_budget if provider in _THINKING_PROVIDERS else None
+
+
+class ReplyCache:
+    """Replies fetched ahead of time (a batch job), keyed by the exact request payload.
+
+    take() builds the payload the client would send for a draw's first attempt and
+    pops a reply stored for that payload, or returns None, and the caller sends
+    the request live. A payload sent more than once (repeats) has one reply per
+    send; identical requests' replies are interchangeable. Thread-safe.
+    """
+
+    def __init__(self):
+        self._replies = {}
+        self._lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @staticmethod
+    def payload_key(payload):
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False)
+                              .encode("utf-8")).hexdigest()
+
+    def put(self, key, reply):
+        with self._lock:
+            self._replies.setdefault(key, deque()).append(reply)
+
+    def __len__(self):
+        with self._lock:
+            return sum(len(q) for q in self._replies.values())
+
+    def take(self, client, messages, json_schema, thinking_budget):
+        # the same builder and arguments client.complete() uses for its first send
+        payload = client._build_payload(messages, json_schema, SATURATION_CREATIVITY,
+                                        thinking_budget=thinking_budget)
+        key = self.payload_key(payload)
+        with self._lock:
+            q = self._replies.get(key)
+            if q:
+                self.hits += 1
+                return q.popleft()
+            self.misses += 1
+            return None
+
+
 def _one_draw(client, messages, json_schema, provider, thinking_budget, max_retries,
-              json_retries, n_cats, extract_json_fn, formatter_fallback_fn):
+              json_retries, n_cats, extract_json_fn, formatter_fallback_fn, reply_cache=None):
     """One variant's call, with classify_single's JSON re-ask and formatter fallback.
+    With a reply_cache, the first attempt takes the cached batch reply when there is one.
 
     Returns (codes dict "1".."n" -> 0/1 or None if unusable, error or None).
     """
     from ._utils import classification_reply_is_usable
 
+    budget = draw_thinking_budget(provider, thinking_budget)
     json_result = '{"1":"e"}'
     for attempt in range(json_retries + 1):
         msgs = messages
@@ -177,13 +235,19 @@ def _one_draw(client, messages, json_schema, provider, thinking_budget, max_retr
             last = messages[-1]
             msgs = messages[:-1] + [{**last, "content": last["content"]
                                      + "\n\nRespond with ONLY valid JSON, no explanation or additional text."}]
-        reply, error = client.complete(
-            messages=msgs,
-            json_schema=json_schema,
-            creativity=SATURATION_CREATIVITY,
-            thinking_budget=thinking_budget if provider in _THINKING_PROVIDERS else None,
-            max_retries=max_retries,
-        )
+        reply = None
+        if attempt == 0 and reply_cache is not None:
+            reply = reply_cache.take(client, msgs, json_schema, budget)
+        if reply is not None:
+            error = None
+        else:
+            reply, error = client.complete(
+                messages=msgs,
+                json_schema=json_schema,
+                creativity=SATURATION_CREATIVITY,
+                thinking_budget=budget,
+                max_retries=max_retries,
+            )
         if error:
             return None, error
         json_result = extract_json_fn(reply)
@@ -236,12 +300,36 @@ def combine_draws(draws, n_cats, multi_label=True):
     return final, shares, n
 
 
+def grid_prompts(response_text, categories_str, n_cats, survey_question="", examples_text="",
+                 multi_label=True, system_prompt="", json_schema=None, variants=VARIANT_IDS,
+                 categories=None, orders=None, repeats=1):
+    """Every prompt in the grid for one response, in grid order (variant, then order,
+    then repeat): a list of (key, messages, schema, order), key = (variant, order
+    index, repeat). Shared by run_saturation and the batch path, so both send the
+    same requests."""
+    identity = tuple(range(n_cats))
+    orders = [identity] if orders is None else [tuple(o) for o in orders]
+    if any(o != identity for o in orders) and categories is None:
+        raise ValueError("run_saturation: shuffled category orders need `categories`")
+    out = []
+    for vid in variants:
+        for oi, order in enumerate(orders):
+            shown = categories_str if order == identity else ordered_categories_str(categories, order)
+            schema = json_schema if order == identity else reorder_schema(json_schema, order)
+            messages = render(vid, response_text, shown, survey_question=survey_question,
+                              examples_text=examples_text, multi_label=multi_label,
+                              system_prompt=system_prompt)
+            for r in range(repeats):
+                out.append(((vid, oi, r), messages, schema, order))
+    return out
+
+
 def run_saturation(client, response_text, categories_str, n_cats, survey_question="",
                    examples_text="", multi_label=True, system_prompt="", json_schema=None,
                    provider="", thinking_budget=0, max_retries=5, json_retries=2,
                    extract_json_fn=None, formatter_fallback_fn=None, variants=VARIANT_IDS,
                    draw_retries=DRAW_RETRIES, retry_delay=1.0, categories=None, orders=None,
-                   repeats=1, workers=1):
+                   repeats=1, workers=1, reply_cache=None):
     """Classify one response once per prompt in the grid and combine.
 
     The grid is variants x orders x repeats (see category_orders). orders=None
@@ -254,26 +342,22 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
     draws coding it 1), "failed", "planned" (the grid size) and "detail"
     ({draw id: the draw's 0/1 codes as a string in original category order, or
     None if unusable}). json_result is the majority label, '{"1":"e"}' with an
-    error when no draw is usable.
+    error when no draw is usable. reply_cache (a ReplyCache) supplies batch
+    replies for the draws' first attempts.
     """
-    identity = tuple(range(n_cats))
-    orders = [identity] if orders is None else [tuple(o) for o in orders]
-    if any(o != identity for o in orders) and categories is None:
-        raise ValueError("run_saturation: shuffled category orders need `categories`")
-    shown = [categories_str if o == identity else ordered_categories_str(categories, o)
-             for o in orders]
-    schemas = [json_schema if o == identity else reorder_schema(json_schema, o) for o in orders]
-    grid = [(vid, oi, r) for vid in variants for oi in range(len(orders)) for r in range(repeats)]
+    prompts = {key: (messages, schema, order) for key, messages, schema, order in grid_prompts(
+        response_text, categories_str, n_cats, survey_question=survey_question,
+        examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
+        json_schema=json_schema, variants=variants, categories=categories, orders=orders,
+        repeats=repeats)}
+    grid = list(prompts)
 
     def draw(key):
-        vid, oi, _ = key
-        messages = render(vid, response_text, shown[oi], survey_question=survey_question,
-                          examples_text=examples_text, multi_label=multi_label,
-                          system_prompt=system_prompt)
-        codes, error = _one_draw(client, messages, schemas[oi], provider, thinking_budget,
+        messages, schema, order = prompts[key]
+        codes, error = _one_draw(client, messages, schema, provider, thinking_budget,
                                  max_retries, json_retries, n_cats, extract_json_fn,
-                                 formatter_fallback_fn)
-        return unshuffle_codes(codes, orders[oi]), error
+                                 formatter_fallback_fn, reply_cache=reply_cache)
+        return unshuffle_codes(codes, order), error
 
     codes, errors = {}, {}
 

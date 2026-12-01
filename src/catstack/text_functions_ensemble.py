@@ -2597,6 +2597,11 @@ def classify_ensemble(
     saturation_seed: int = 20261116,
     saturation_workers: int = 1,
     saturation_keep_draws: bool = False,
+    # saturation in batch mode: draws prefetched as batch jobs (_saturation_batch.py)
+    saturation_batch: bool = False,
+    saturation_batch_dir=None,
+    batch_poll_interval: float = 60.0,
+    batch_timeout: float = 86400.0,
     # Diagnostic: keep each model's raw reply per row (see _raw_capture.py)
     test: bool = False,
 ):
@@ -3109,6 +3114,20 @@ Categorize {cove_noun} {cove_categorize}:
         _sat_orders = category_orders(len(categories), saturation_orders, saturation_seed)
         print(describe_grid(len(categories), _sat_variants, saturation_orders, _sat_orders,
                             saturation_repeats))
+    # saturation_batch: every draw's first request answered ahead of time by batch jobs
+    _sat_cache = None
+    if saturation and saturation_batch:
+        from ._saturation_batch import prefetch_saturation_replies
+        if len(model_configs) != 1 or is_pdf_mode or is_image_mode:
+            raise ValueError("saturation batch mode needs one model and text input")
+        _sat_cache = prefetch_saturation_replies(
+            model_configs[0], items_to_process, n_cats=len(categories), categories=categories,
+            categories_str=categories_str, orders=_sat_orders, variants=_sat_variants,
+            repeats=saturation_repeats, survey_question=survey_question,
+            examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
+            json_schema=json_schemas[model_configs[0]["model"]], thinking_budget=thinking_budget,
+            state_dir=saturation_batch_dir, poll_interval=batch_poll_interval,
+            timeout=batch_timeout)
 
     # Classification function for single model + single item (text, PDF page, or image)
     def classify_single(cfg: dict, item, _recorder=None, _row=None) -> tuple:
@@ -3371,6 +3390,7 @@ Categorize {cove_noun} {cove_categorize}:
                         orders=_sat_orders,
                         repeats=saturation_repeats,
                         workers=saturation_workers,
+                        reply_cache=_sat_cache,
                     )
                     if _row is not None:
                         with _saturation_lock:
@@ -3837,6 +3857,10 @@ Categorize {cove_noun} {cove_categorize}:
 
     # Build output DataFrames
     print("Building output DataFrames...")
+    if _sat_cache is not None:
+        print(f"[batch] saturation draws: {_sat_cache.hits:,} answered by the batch, "
+              f"{_sat_cache.misses:,} first attempts sent live; {len(_sat_cache):,} batch "
+              "replies unused")
     _sat_kwargs = ({"saturation_stats": _saturation_stats,
                     "saturation_keep_draws": saturation_keep_draws} if saturation else {})
     if _raw_store is None:
