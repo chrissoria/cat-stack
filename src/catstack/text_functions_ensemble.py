@@ -2326,12 +2326,16 @@ def _save_partial_results(
     categories: list,
     filename: str,
     save_directory: str,
+    saturation_stats: dict = None,
+    saturation_keep_draws: bool = False,
 ) -> None:
     """
     Save partial results to file for safety/incremental saves.
 
     This is a simplified version of build_output_dataframes that only
     saves the combined DataFrame without building per-model DataFrames.
+    With saturation_stats (saturation=True), the category cells hold the
+    proportions of draws, as in the final output, not the majority labels.
     """
     model_names = [cfg["sanitized_name"] for cfg in model_configs]
     num_categories = len(categories)
@@ -2406,6 +2410,11 @@ def _save_partial_results(
 
     # Create DataFrame and save
     partial_df = pd.DataFrame(rows)
+    if saturation_stats is not None and len(partial_df):
+        from ._saturation import apply_saturation_proportions
+        partial_df.insert(0, "input_index", range(len(partial_df)))  # as build_output_dataframes
+        apply_saturation_proportions(partial_df, saturation_stats, model_names, num_categories,
+                                     keep_draws=saturation_keep_draws, report_short=False)
 
     save_path = filename
     if save_directory:
@@ -3114,6 +3123,42 @@ Categorize {cove_noun} {cove_categorize}:
         _sat_orders = category_orders(len(categories), saturation_orders, saturation_seed)
         print(describe_grid(len(categories), _sat_variants, saturation_orders, _sat_orders,
                             saturation_repeats))
+        # Options that change a single call's flow can't carry over to the grid:
+        # fail here rather than run the grid without them.
+        _two_step = [cfg["sanitized_name"] for cfg in model_configs if cfg.get("use_two_step")]
+        if _two_step:
+            raise ValueError(
+                "saturation=True can't run two-step classification, which is on for "
+                + ", ".join(_two_step) + " (two_step_classify, or Ollama's default). "
+                "Pass two_step_classify=False to classify with the saturation grid.")
+        if len(model_configs) > 1:
+            if embedding_tiebreaker_state is not None:
+                raise ValueError(
+                    "saturation=True with several models can't use embedding_tiebreaker: the "
+                    "consensus is the mean of the models' proportions, so there are no ties to break.")
+            if consensus_threshold != "unanimous":
+                raise ValueError(
+                    f"saturation=True with several models can't apply consensus_threshold="
+                    f"{consensus_threshold!r}: category_k_consensus is the mean of the models' "
+                    "proportions. Apply a threshold to that column afterwards instead.")
+            print("[CatLLM] saturation with several models: category_k_consensus is the mean of "
+                  "the models' proportions (consensus_threshold is not applied).")
+    def _partial_saturation_kwargs():
+        """Safety saves under saturation=True write proportions, like the final file."""
+        if not saturation:
+            return {}
+        with _saturation_lock:
+            stats = dict(_saturation_stats)
+        return {"saturation_stats": stats, "saturation_keep_draws": saturation_keep_draws}
+
+    def _saturation_creativity(cfg):
+        """A draw's temperature: the model's own creativity, else classify()'s, else 0."""
+        from ._saturation import SATURATION_CREATIVITY
+        for c in (cfg.get("creativity"), creativity):
+            if c is not None:
+                return c
+        return SATURATION_CREATIVITY
+
     # saturation_batch: every draw's first request answered ahead of time by batch jobs
     _sat_cache = None
     if saturation and saturation_batch:
@@ -3127,7 +3172,8 @@ Categorize {cove_noun} {cove_categorize}:
             examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
             json_schema=json_schemas[model_configs[0]["model"]], thinking_budget=thinking_budget,
             state_dir=saturation_batch_dir, poll_interval=batch_poll_interval,
-            timeout=batch_timeout)
+            timeout=batch_timeout, creativity=_saturation_creativity(model_configs[0]),
+            prompt_style=prompt_style)
 
     # Classification function for single model + single item (text, PDF page, or image)
     def classify_single(cfg: dict, item, _recorder=None, _row=None) -> tuple:
@@ -3391,6 +3437,8 @@ Categorize {cove_noun} {cove_categorize}:
                         repeats=saturation_repeats,
                         workers=saturation_workers,
                         reply_cache=_sat_cache,
+                        creativity=_saturation_creativity(cfg),
+                        prompt_style=prompt_style,
                     )
                     if _row is not None:
                         with _saturation_lock:
@@ -3700,6 +3748,7 @@ Categorize {cove_noun} {cove_categorize}:
                 categories,
                 filename,
                 save_directory,
+                **_partial_saturation_kwargs(),
             )
 
         # Per-row delay to avoid rate limits when models share a provider
@@ -3806,6 +3855,7 @@ Categorize {cove_noun} {cove_categorize}:
                     categories,
                     filename,
                     save_directory,
+                    **_partial_saturation_kwargs(),
                 )
 
             # Early exit if ALL retries failed (likely server down or out of credits)

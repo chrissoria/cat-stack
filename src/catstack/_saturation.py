@@ -1,8 +1,10 @@
 """Saturation prompting: classify one text once per prompt in a grid of equivalent prompts.
 
 classify(saturation=True) sends every variant in catstack.prompts.saturation_prompts
-(v01 ... v10) for each response, at temperature 0, so the draws differ only in
-wording. saturation_orders > 1 crosses each wording with that many category
+(v01 ... v10) for each response, at temperature 0 unless classify() was given a
+creativity, so the draws differ only in wording. v01 is the plain single-call prompt
+in classify()'s prompt_style, built by the same function a single call uses, so
+(v01, original order) is exactly the prompt saturation=False would send. saturation_orders > 1 crosses each wording with that many category
 orders (the original order plus shuffled ones; see "The prompt grid" below), and
 saturation_repeats sends each prompt more than once. The main output is, for
 every response and category, the proportion of usable draws that assigned the
@@ -57,7 +59,8 @@ SATURATION_SEED = 20261116  # default seed for the shuffled category orders
 #
 # Every wording variant is crossed with the same category orders, so wording
 # and order effects can be told apart. Order 0 is always the original order,
-# which makes (v01, order 0) the plain single-call prompt. The other orders
+# which makes (v01, order 0) the plain single-call prompt (in the run's
+# prompt_style; see grid_prompts). The other orders
 # are distinct random permutations from a seeded generator, the same for every
 # response. Each shown order is numbered 1..K from the top; a reply is mapped
 # back to the original category numbers before the draws are combined.
@@ -204,9 +207,10 @@ class ReplyCache:
         with self._lock:
             return sum(len(q) for q in self._replies.values())
 
-    def take(self, client, messages, json_schema, thinking_budget):
+    def take(self, client, messages, json_schema, thinking_budget,
+             creativity=SATURATION_CREATIVITY):
         # the same builder and arguments client.complete() uses for its first send
-        payload = client._build_payload(messages, json_schema, SATURATION_CREATIVITY,
+        payload = client._build_payload(messages, json_schema, creativity,
                                         thinking_budget=thinking_budget)
         key = self.payload_key(payload)
         with self._lock:
@@ -219,9 +223,12 @@ class ReplyCache:
 
 
 def _one_draw(client, messages, json_schema, provider, thinking_budget, max_retries,
-              json_retries, n_cats, extract_json_fn, formatter_fallback_fn, reply_cache=None):
+              json_retries, n_cats, extract_json_fn, formatter_fallback_fn, reply_cache=None,
+              creativity=SATURATION_CREATIVITY):
     """One variant's call, with classify_single's JSON re-ask and formatter fallback.
     With a reply_cache, the first attempt takes the cached batch reply when there is one.
+    formatter_fallback_fn(json_result, reply) must read the reply in the shown
+    category order (run_saturation binds it to the order).
 
     Returns (codes dict "1".."n" -> 0/1 or None if unusable, error or None).
     """
@@ -237,14 +244,14 @@ def _one_draw(client, messages, json_schema, provider, thinking_budget, max_retr
                                      + "\n\nRespond with ONLY valid JSON, no explanation or additional text."}]
         reply = None
         if attempt == 0 and reply_cache is not None:
-            reply = reply_cache.take(client, msgs, json_schema, budget)
+            reply = reply_cache.take(client, msgs, json_schema, budget, creativity)
         if reply is not None:
             error = None
         else:
             reply, error = client.complete(
                 messages=msgs,
                 json_schema=json_schema,
-                creativity=SATURATION_CREATIVITY,
+                creativity=creativity,
                 thinking_budget=budget,
                 max_retries=max_retries,
             )
@@ -300,13 +307,30 @@ def combine_draws(draws, n_cats, multi_label=True):
     return final, shares, n
 
 
+def single_call_messages(response_text, categories_str, survey_question="", examples_text="",
+                         multi_label=True, system_prompt="", prompt_style="catllm_0.0.97"):
+    """The plain single-call prompt, built exactly as classify(saturation=False) builds
+    it for a text response (no chain of thought, step-back or context_prompt)."""
+    from .text_functions_ensemble import build_context_line, build_text_classification_prompt
+    return build_text_classification_prompt(
+        response_text, categories_str,
+        survey_question_context=build_context_line(survey_question, prompt_style),
+        examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
+        prompt_style=prompt_style)
+
+
 def grid_prompts(response_text, categories_str, n_cats, survey_question="", examples_text="",
                  multi_label=True, system_prompt="", json_schema=None, variants=VARIANT_IDS,
-                 categories=None, orders=None, repeats=1):
+                 categories=None, orders=None, repeats=1, prompt_style=None):
     """Every prompt in the grid for one response, in grid order (variant, then order,
     then repeat): a list of (key, messages, schema, order), key = (variant, order
     index, repeat). Shared by run_saturation and the batch path, so both send the
-    same requests."""
+    same requests.
+
+    prompt_style (classify()'s): v01 is then the single-call prompt in that style
+    (single_call_messages), so (v01, original order) is what saturation=False sends.
+    With "catllm_0.0.97" this is the same text as v01.json. None keeps v01.json's
+    wording (callers outside classify)."""
     identity = tuple(range(n_cats))
     orders = [identity] if orders is None else [tuple(o) for o in orders]
     if any(o != identity for o in orders) and categories is None:
@@ -316,9 +340,15 @@ def grid_prompts(response_text, categories_str, n_cats, survey_question="", exam
         for oi, order in enumerate(orders):
             shown = categories_str if order == identity else ordered_categories_str(categories, order)
             schema = json_schema if order == identity else reorder_schema(json_schema, order)
-            messages = render(vid, response_text, shown, survey_question=survey_question,
-                              examples_text=examples_text, multi_label=multi_label,
-                              system_prompt=system_prompt)
+            if vid == "v01" and prompt_style is not None:
+                messages = single_call_messages(
+                    response_text, shown, survey_question=survey_question,
+                    examples_text=examples_text, multi_label=multi_label,
+                    system_prompt=system_prompt, prompt_style=prompt_style)
+            else:
+                messages = render(vid, response_text, shown, survey_question=survey_question,
+                                  examples_text=examples_text, multi_label=multi_label,
+                                  system_prompt=system_prompt)
             for r in range(repeats):
                 out.append(((vid, oi, r), messages, schema, order))
     return out
@@ -329,7 +359,8 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
                    provider="", thinking_budget=0, max_retries=5, json_retries=2,
                    extract_json_fn=None, formatter_fallback_fn=None, variants=VARIANT_IDS,
                    draw_retries=DRAW_RETRIES, retry_delay=1.0, categories=None, orders=None,
-                   repeats=1, workers=1, reply_cache=None):
+                   repeats=1, workers=1, reply_cache=None, creativity=SATURATION_CREATIVITY,
+                   prompt_style=None):
     """Classify one response once per prompt in the grid and combine.
 
     The grid is variants x orders x repeats (see category_orders). orders=None
@@ -343,20 +374,31 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
     ({draw id: the draw's 0/1 codes as a string in original category order, or
     None if unusable}). json_result is the majority label, '{"1":"e"}' with an
     error when no draw is usable. reply_cache (a ReplyCache) supplies batch
-    replies for the draws' first attempts.
+    replies for the draws' first attempts. creativity is the temperature every
+    draw sends; prompt_style sets v01's wording (see grid_prompts).
     """
     prompts = {key: (messages, schema, order) for key, messages, schema, order in grid_prompts(
         response_text, categories_str, n_cats, survey_question=survey_question,
         examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
         json_schema=json_schema, variants=variants, categories=categories, orders=orders,
-        repeats=repeats)}
+        repeats=repeats, prompt_style=prompt_style)}
     grid = list(prompts)
+    identity = tuple(range(n_cats))
+
+    def formatter_for(order):
+        # The formatter numbers categories as listed; a shuffled draw's reply is
+        # keyed by shown position, so it must see the categories in shown order.
+        if formatter_fallback_fn is None or order == identity or categories is None:
+            return formatter_fallback_fn
+        shown = [categories[i] for i in order]
+        return lambda json_result, reply: formatter_fallback_fn(json_result, reply, shown)
 
     def draw(key):
         messages, schema, order = prompts[key]
         codes, error = _one_draw(client, messages, schema, provider, thinking_budget,
                                  max_retries, json_retries, n_cats, extract_json_fn,
-                                 formatter_fallback_fn, reply_cache=reply_cache)
+                                 formatter_for(order), reply_cache=reply_cache,
+                                 creativity=creativity)
         return unshuffle_codes(codes, order), error
 
     codes, errors = {}, {}
@@ -396,7 +438,8 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
 # Output helpers (used by build_output_dataframes)
 # ---------------------------------------------------------------------------
 
-def apply_saturation_proportions(df, stats, model_names, n_cats, keep_draws=False):
+def apply_saturation_proportions(df, stats, model_names, n_cats, keep_draws=False,
+                                 report_short=True):
     """Replace each model's category columns with the proportion of usable draws that
     assigned the category, and add saturation_draws_{model} after processing_status.
     keep_draws=True also adds saturation_detail_{model}: a JSON object mapping each
@@ -404,18 +447,23 @@ def apply_saturation_proportions(df, stats, model_names, n_cats, keep_draws=Fals
     category order ('0100...'), or null for an unusable draw.
     With several models, category_k_consensus becomes the mean of the models'
     proportions and the 0/1 agreement / resolved_by columns are dropped.
-    stats is {(row, model): stats dict}; rows are matched on input_index."""
+    Rows whose processing_status is "error" (e.g. fail_strategy="strict" with a
+    failed model) keep empty category cells, as a single-call run leaves them.
+    stats is {(row, model): stats dict}; rows are matched on input_index.
+    report_short=False skips the note on rows with missing draws (partial saves)."""
     import pandas as pd
 
     rows = df["input_index"].tolist()
     pos = list(df.columns).index("processing_status") + 1 if "processing_status" in df else len(df.columns)
+    errored = (df["processing_status"] == "error").tolist() if "processing_status" in df \
+        else [False] * len(rows)
     for m in model_names:
         got = [stats.get((r, m)) for r in rows]
         for k in range(n_cats):
             col = f"category_{k + 1}_{m}"
             if col in df:
-                df[col] = pd.array([g["shares"][k] if g and g["shares"][k] is not None else None
-                                    for g in got], dtype="Float64")
+                df[col] = pd.array([g["shares"][k] if g and not bad and g["shares"][k] is not None
+                                    else None for g, bad in zip(got, errored)], dtype="Float64")
         df.insert(pos, f"saturation_draws_{m}",
                   pd.array([g["draws"] if g else None for g in got], dtype="Int64"))
         pos += 1
@@ -430,6 +478,8 @@ def apply_saturation_proportions(df, stats, model_names, n_cats, keep_draws=Fals
                 df[f"category_{k}_consensus"] = df[cols].mean(axis=1, skipna=True).astype("Float64")
         df.drop(columns=[c for c in df.columns if c.endswith("_agreement") or c.endswith("_resolved_by")],
                 inplace=True)
+    if not report_short:
+        return df
     # Report rows that ended with fewer usable draws than the grid planned
     planned = max((g.get("planned", len(VARIANT_IDS)) for g in stats.values() if g),
                   default=len(VARIANT_IDS))

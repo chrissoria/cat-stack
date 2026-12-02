@@ -2,7 +2,10 @@
 
 Variant "v01" is cat-llm 0.0.97's survey prompt exactly as cat-stack renders it
 with prompt_style="catllm_0.0.97" (the default in cat-survey >= 0.4.0 and cat-llm
->= 3.5.0). Variants "v02"-"v10" reword only the surface of four pieces:
+>= 3.5.0). classify(saturation=True) builds v01 with the single-call prompt builder
+in its own prompt_style instead (catstack._saturation.single_call_messages), so v01
+is always the prompt saturation=False sends; with "catllm_0.0.97" that is v01.json's
+text. Variants "v02"-"v10" reword only the surface of four pieces:
 
     context        the opening line that states the survey question
     categorize     the "Categorize this survey response ..." line

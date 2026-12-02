@@ -42,7 +42,8 @@ MAX_FAILED_SHARE = 0.02         # above this share of failed requests, stop inst
 
 def saturation_requests(client, items, n_cats, categories, categories_str, orders, variants,
                         repeats, survey_question, examples_text, multi_label, system_prompt,
-                        json_schema, thinking_budget, provider):
+                        json_schema, thinking_budget, provider, creativity=SATURATION_CREATIVITY,
+                        prompt_style=None):
     """[(custom_id, payload key, payload)] for every draw's first request, in row order.
     Rows classify skips (missing text) are skipped here too."""
     budget = draw_thinking_budget(provider, thinking_budget)
@@ -54,8 +55,9 @@ def saturation_requests(client, items, n_cats, categories, categories_str, order
                 item, categories_str, n_cats, survey_question=survey_question,
                 examples_text=examples_text, multi_label=multi_label,
                 system_prompt=system_prompt, json_schema=json_schema, variants=variants,
-                categories=categories, orders=orders, repeats=repeats):
-            payload = client._build_payload(messages, schema, SATURATION_CREATIVITY,
+                categories=categories, orders=orders, repeats=repeats,
+                prompt_style=prompt_style):
+            payload = client._build_payload(messages, schema, creativity,
                                             thinking_budget=budget)
             out.append((f"i{i}-{draw_id(*key)}", ReplyCache.payload_key(payload), payload))
     return out
@@ -123,7 +125,8 @@ def prefetch_saturation_replies(cfg, items, *, n_cats, categories, categories_st
                                 variants, repeats, survey_question="", examples_text="",
                                 multi_label=True, system_prompt="", json_schema=None,
                                 thinking_budget=0, state_dir=None, poll_interval=60.0,
-                                timeout=86400.0, max_failed_share=None, max_requests=None):
+                                timeout=86400.0, max_failed_share=None, max_requests=None,
+                                creativity=SATURATION_CREATIVITY, prompt_style=None):
     """Send every draw's first request as Message Batches jobs; return a ReplyCache."""
     max_failed_share = MAX_FAILED_SHARE if max_failed_share is None else max_failed_share
     provider, api_key, model = cfg["provider"], cfg["api_key"], cfg["model"]
@@ -132,7 +135,8 @@ def prefetch_saturation_replies(cfg, items, *, n_cats, categories, categories_st
     client = UnifiedLLMClient(provider=provider, api_key=api_key, model=model)
     reqs = saturation_requests(client, items, n_cats, categories, categories_str, orders, variants,
                                repeats, survey_question, examples_text, multi_label, system_prompt,
-                               json_schema, thinking_budget, provider)
+                               json_schema, thinking_budget, provider, creativity=creativity,
+                               prompt_style=prompt_style)
     if not reqs:
         return ReplyCache()
     key_of = {cid: key for cid, key, _ in reqs}

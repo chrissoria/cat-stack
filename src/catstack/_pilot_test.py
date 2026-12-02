@@ -152,8 +152,11 @@ def collect_corrections(
             val = 0
             if col in pilot_result.columns:
                 raw = row[col]
-                if raw is not None and str(raw) == "1":
-                    val = 1
+                # 0/1 codes, or a saturation proportion of draws (coded at >= 0.5)
+                try:
+                    val = int(raw is not None and float(raw) >= 0.5)
+                except (TypeError, ValueError):
+                    val = 0
             cat_values[cat] = val
 
         review_items.append({

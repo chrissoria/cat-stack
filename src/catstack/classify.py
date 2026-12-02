@@ -255,14 +255,22 @@ def classify(
         chain_of_thought (bool): Enable step-by-step reasoning. Default False.
         saturation (bool): Saturation prompting. Each text response is classified
             once per prompt-wording variant (catstack.prompts.saturation_prompts,
-            v01-v10; v01 is cat-llm 0.0.97's survey prompt) at temperature 0, so
-            the draws differ only in wording. Each category cell then holds the
-            proportion of usable draws that assigned it (2 of 10 -> 0.2), and
-            saturation_draws gives the number of usable draws. 10 calls per
-            response per model with the defaults below. Text input only; not
-            combinable with batch_mode, chain_of_thought, chain_of_verification,
-            step_back_prompt, context_prompt, categories_per_call or
-            two_step_classify. Default False.
+            v01-v10), so the draws differ only in wording. v01 is the plain
+            single-call prompt in this call's prompt_style, so (v01, original
+            order) is exactly what saturation=False sends; v02-v10 reword cat-llm
+            0.0.97's survey prompt. Draws use creativity (per-model creativity
+            first) when it is set, else temperature 0. Each category cell then
+            holds the proportion of usable draws that assigned it (2 of 10 -> 0.2),
+            and saturation_draws gives the number of usable draws. 10 calls per
+            response per model with the defaults below. The same system_prompt,
+            examples, add_other, multi_label, use_json_schema, json_formatter,
+            thinking_budget, retries, safety saves, pilot_test and fail_strategy
+            apply. Text input only. Not combinable with chain_of_thought,
+            chain_of_verification, step_back_prompt, context_prompt,
+            categories_per_call or two-step classification; with several models,
+            category_k_consensus is the mean of their proportions, so
+            consensus_threshold and embedding_tiebreaker don't apply. batch_mode
+            works with one Anthropic model (see batch_mode). Default False.
         saturation_orders (int): Category orders crossed with every wording
             variant. 1 (default) keeps the original order. N > 1 adds N-1
             shuffled orders (the same ones for every response, from
@@ -543,9 +551,9 @@ def classify(
         _sat_type = _sat_detect(input_data)
         if _sat_type in ("pdf", "image"):
             raise ValueError(f"saturation=True supports text input only, got {_sat_type} input.")
-        if creativity not in (None, 0):
-            print(f"[CatLLM] saturation=True: draws use temperature 0; creativity={creativity} "
-                  "is not used.")
+        if creativity is not None:
+            print(f"[CatLLM] saturation=True: every draw uses creativity={creativity} "
+                  "(temperature 0 when creativity is not set).")
         from ._saturation import check_saturation_options
         saturation_variants = check_saturation_options(
             saturation_variants, saturation_orders, saturation_repeats, saturation_workers)
@@ -682,6 +690,14 @@ def classify(
             system_prompt=system_prompt,
             two_step_classify=two_step_classify,
             categories_per_call=categories_per_call,
+            prompt_style=prompt_style,
+            # the pilot classifies the way the full run will (live, not batch)
+            saturation=saturation,
+            saturation_orders=saturation_orders,
+            saturation_variants=saturation_variants,
+            saturation_repeats=saturation_repeats,
+            saturation_seed=saturation_seed,
+            saturation_workers=saturation_workers,
         )
 
         pilot_result = run_pilot_test(
@@ -728,6 +744,9 @@ def classify(
         if tune_result["system_prompt"]:
             system_prompt = tune_result["system_prompt"]
             print(f"\n[CatLLM] Using optimized prompt from prompt_tune.\n")
+            if saturation:
+                print("[CatLLM] saturation=True: prompt_tune tuned the prompt on single calls; "
+                      "the tuned system prompt is prepended to every prompt in the grid.")
 
     # =========================================================================
     # Validate categories_per_call

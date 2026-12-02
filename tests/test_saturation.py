@@ -14,7 +14,11 @@ Q = "Why did you move?"
 
 
 def _variant_of(prompt):
-    """Which variant a prompt was rendered from (by its context line)."""
+    """Which variant a prompt was rendered from (by its context line). v01 is the
+    single-call prompt in the run's prompt_style: "Context: ..." in the default
+    "current" style, v01.json's line in "catllm_0.0.97"."""
+    if prompt.startswith(f"Context: {Q}."):
+        return "v01"
     for vid in VARIANT_IDS:
         if VARIANTS[vid]["context"].format(question=Q) in prompt:
             return vid
