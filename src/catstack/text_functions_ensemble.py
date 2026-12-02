@@ -2818,8 +2818,6 @@ def classify_ensemble(
 
     # Prepare model configurations
     print(f"Validating {len(models)} model configuration(s)...")
-    if saturation and two_step_classify is None:
-        two_step_classify = False   # Ollama's default two-step doesn't run in the grid
     model_configs = prepare_model_configs(
         models,
         auto_download=auto_download,
@@ -3127,12 +3125,17 @@ Categorize {cove_noun} {cove_categorize}:
                             saturation_repeats))
         # Options that change a single call's flow can't carry over to the grid:
         # fail here rather than run the grid without them.
+        # Two-step models (Ollama's default, or two_step_classify) run the grid in
+        # two phases: every draw's category names first, then structuring
+        # (run_saturation(two_step=True)).
         _two_step = [cfg["sanitized_name"] for cfg in model_configs if cfg.get("use_two_step")]
         if _two_step:
-            raise ValueError(
-                "saturation=True can't run two-step classification, which is on for "
-                + ", ".join(_two_step) + " (two_step_classify in its options). "
-                "Remove it to classify with the saturation grid.")
+            print("[CatLLM] saturation with two-step classification for " + ", ".join(_two_step)
+                  + ": every draw names its categories in plain text, then the distinct "
+                  "replies are structured (in code where the names match, else by a step-2 call).")
+            if saturation_batch:
+                raise ValueError("saturation batch mode can't run two-step classification ("
+                                 + ", ".join(_two_step) + ").")
         if len(model_configs) > 1:
             if embedding_tiebreaker_state is not None:
                 raise ValueError(
@@ -3441,6 +3444,7 @@ Categorize {cove_noun} {cove_categorize}:
                         reply_cache=_sat_cache,
                         creativity=_saturation_creativity(cfg),
                         prompt_style=prompt_style,
+                        two_step=bool(cfg.get("use_two_step")),
                     )
                     if _row is not None:
                         with _saturation_lock:

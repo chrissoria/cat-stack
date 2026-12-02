@@ -2,16 +2,23 @@
 See the package docstring.
 
 Placeholders: {question} in "context"; {response_text} in "categorize" and
-"categorize_single". The "json" lines carry no placeholders.
+"categorize_single". The "json" and "names" lines carry no placeholders.
+
+"names" / "names_single" are the answer lines for two-step classification: the
+model writes the names of the categories that apply, one per line (or "None"),
+and a second step turns the names into the JSON codes (_saturation.run_saturation
+with two_step=True).
 """
 
 import json
 import re
 from importlib import resources
 
-FIELDS = ("context", "categorize", "categorize_single", "json", "json_single")
+FIELDS = ("context", "categorize", "categorize_single", "json", "json_single", "names",
+          "names_single")
 _PLACEHOLDERS = {"context": {"question"}, "categorize": {"response_text"},
-                 "categorize_single": {"response_text"}, "json": set(), "json_single": set()}
+                 "categorize_single": {"response_text"}, "json": set(), "json_single": set(),
+                 "names": set(), "names_single": set()}
 
 
 def load_variants(folder=None):
@@ -49,7 +56,7 @@ VARIANT_IDS = tuple(VARIANTS)
 
 
 def render(variant, response_text, categories_str, survey_question="", examples_text="",
-           multi_label=True, system_prompt=""):
+           multi_label=True, system_prompt="", answer="json"):
     """Messages for one classification call, in cat-stack's message format.
 
     Laid out exactly as catstack.text_functions_ensemble.build_text_classification_prompt
@@ -65,6 +72,8 @@ def render(variant, response_text, categories_str, survey_question="", examples_
         examples_text: few-shot examples text, or "".
         multi_label: False for single-label tasks.
         system_prompt: text prepended to the user message, or "".
+        answer: "json" (the JSON codes) or "names" (two-step step 1: the names of
+            the categories that apply, one per line).
     """
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {VARIANT_IDS}, got {variant!r}")
@@ -72,7 +81,9 @@ def render(variant, response_text, categories_str, survey_question="", examples_
     context = v["context"].format(question=survey_question) if survey_question else ""
     categorize = (v["categorize"] if multi_label else v["categorize_single"]).format(
         response_text=response_text)
-    json_line = v["json"] if multi_label else v["json_single"]
+    if answer not in ("json", "names"):
+        raise ValueError(f"answer must be 'json' or 'names', got {answer!r}")
+    json_line = v[answer] if multi_label else v[answer + "_single"]
     user_prompt = f"""{context}
 {categorize}
 {categories_str}

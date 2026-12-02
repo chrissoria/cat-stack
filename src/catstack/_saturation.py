@@ -28,6 +28,17 @@ request payload. The draws then run as above, but a draw whose request is in the
 cache takes the batch reply instead of calling the API; anything else (a JSON
 re-ask, a request the batch lost) is sent live as before.
 
+Two-step classification (classify's default for Ollama models, or
+two_step_classify=True) runs the grid in two phases. Phase 1 sends every prompt
+in the grid asking for the names of the categories that apply, one per line, in
+plain text (v01 is then the single call's step-1 prompt; the other variants use
+their "names" answer line). Phase 2 structures the replies: identical replies
+are structured once, a reply whose lines all name a category (or a shown
+number, read in that draw's order) is coded in code, and only the rest go to the
+step-2 LLM call (once per distinct reply, original category numbers, the JSON
+schema enforced), then to the fine-tuned formatter. Step 2 sees names, not
+positions, so its codes need no unshuffling. See run_saturation.
+
 A majority label is also formed, only so the row passes through the usual
 consensus / retry machinery (it is not in the output):
   multi-label   category k is 1 when more than half of the usable draws code it 1;
@@ -40,6 +51,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import threading
 import time
 from collections import deque
@@ -51,6 +63,20 @@ from .prompts.saturation_prompts import VARIANT_IDS, render
 SATURATION_CREATIVITY = 0  # draws differ in wording (and category order) only
 DRAW_RETRIES = 2           # extra passes over draws that failed with an API error
 SATURATION_SEED = 20261116  # default seed for the shuffled category orders
+# Two-step reply caps (Ollama only). A list of names, and a K-key JSON object, are
+# short; a small local model that loops on its answer stops here instead of
+# filling the context (qwen3:0.6b did, at about 10 s a call). Ollama has no
+# separate thinking budget and its reasoning counts against the cap, so with
+# thinking on the cap is the thinking budget plus the answer's cap. Uncapped,
+# qwen3:0.6b's thinking often ran to Ollama's 10-minute timeout; a thought cut
+# off at the cap leaves an empty answer, and that draw is dropped.
+TWO_STEP_NAMES_MAX_TOKENS = 512
+TWO_STEP_JSON_MAX_TOKENS = 256
+
+
+def two_step_cap(answer_cap, thinking_budget):
+    """The output-token cap for a two-step call: the answer's cap, plus the thinking budget."""
+    return answer_cap + (int(thinking_budget) if thinking_budget else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +333,139 @@ def combine_draws(draws, n_cats, multi_label=True):
     return final, shares, n
 
 
+# ---------------------------------------------------------------------------
+# Two-step: reading a step-1 reply (category names, one per line)
+# ---------------------------------------------------------------------------
+
+_BULLET = re.compile(r"^\s*(?:[-*\u2022]+|\(?(\d+)[.):]?)\s*")
+_NONE_WORDS = {"none", "no categories", "none apply", "no category", "n/a"}
+
+
+def _norm_name(text):
+    """Case-folded, trimmed, quotes/markdown and trailing punctuation removed."""
+    t = text.strip().strip("*_`\"'\u201c\u201d\u2018\u2019").strip()
+    t = re.sub(r"\s+", " ", t).rstrip(".,;:").strip()
+    return t.casefold()
+
+
+def _reply_lines(reply):
+    """The lines of a step-1 reply; a JSON list (or an object holding one) counts too."""
+    reply = re.sub(r"<think>.*?</think>", "", reply or "", flags=re.S).strip()
+    try:
+        obj = json.loads(reply)
+    except (json.JSONDecodeError, TypeError):
+        obj = None
+    if isinstance(obj, dict):
+        obj = next((v for v in obj.values() if isinstance(v, list)), None)
+    if isinstance(obj, list) and all(isinstance(x, str) for x in obj):
+        return [x for x in obj if x.strip()]
+    return [ln for ln in reply.splitlines() if ln.strip()]
+
+
+def _match_name(text, norm_cats):
+    """The index of the one category `text` names (exact, else one unambiguous
+    partial match), or None."""
+    t = _norm_name(text)
+    if not t:
+        return None
+    # a category written "Name: description" also matches by its name alone
+    exact = [i for i, c in enumerate(norm_cats) if c == t or c.split(":")[0].strip() == t]
+    if len(exact) == 1:
+        return exact[0]
+    if len(t) < 3:
+        return None
+    part = [i for i, c in enumerate(norm_cats) if c.startswith(t) or t in c or c in t]
+    return part[0] if len(part) == 1 else None
+
+
+def read_names_reply(reply, categories, order=None):
+    """Read a two-step step-1 reply in code.
+
+    Each line is a category name (bullets and "3." prefixes stripped) or a bare
+    shown number, read in this draw's `order`. A line that matches no category on
+    its own may be a comma- or semicolon-separated list. "None" (alone) codes
+    nothing.
+
+    Returns (codes, canonical): codes is {"1".."K": 0/1} in original category
+    numbers, or None when some line can't be read; lines that say "None" ("None",
+    "1. None", "Financial: None") code nothing; canonical is the reply with
+    numbers replaced by names and markup stripped, one name per line, the same
+    for any category order (the text step 2 sees, and the key identical replies
+    share). canonical is None for an empty reply (an unusable draw).
+    """
+    order = tuple(range(len(categories))) if order is None else tuple(order)
+    norm_cats = [_norm_name(c) for c in categories]
+    lines = _reply_lines(reply)
+    if not lines:
+        return None, None
+    found, canon, unread = set(), [], False
+    for ln in lines:
+        m = _BULLET.match(ln)
+        num, rest = (m.group(1), ln[m.end():]) if m else (None, ln)
+        # "None" codes nothing, alone, numbered ("1. None"), or against a
+        # category ("3. Financial: None", a model listing every category)
+        if _norm_name(rest) in _NONE_WORDS or re.search(r":\s*none\W*$", rest, flags=re.I):
+            continue
+        if num is not None and not _norm_name(rest):
+            j = int(num) - 1                         # a bare shown number
+            if 0 <= j < len(order):
+                found.add(order[j])
+                canon.append(categories[order[j]])
+            else:
+                unread = True
+                canon.append(ln.strip())
+            continue
+        i = _match_name(rest, norm_cats)
+        if i is None:
+            pieces = [p for p in re.split(r"[;,]", rest) if p.strip()]
+            idx = [_match_name(p, norm_cats) for p in pieces] if len(pieces) > 1 else [None]
+            if all(x is not None for x in idx):
+                found.update(idx)
+                canon.extend(categories[x] for x in idx)
+                continue
+            unread = True
+            canon.append(_norm_name(rest) if _norm_name(rest) else ln.strip())
+            continue
+        found.add(i)
+        canon.append(categories[i])
+    canonical = "\n".join(dict.fromkeys(canon)) or "None"
+    if unread:
+        return None, canonical
+    return {str(k + 1): int(k in found) for k in range(len(categories))}, canonical
+
+
+def structure_names_replies(client, canonicals, categories, json_schema=None, max_retries=5,
+                            thinking_budget=None, formatter_fallback_fn=None, workers=1):
+    """Step 2 for the distinct step-1 replies code couldn't read: one LLM call each
+    (two_step_format, original category numbers), then the formatter when step 2
+    fails or returns all zeros for a reply that named something.
+    Returns {canonical: codes dict or None}."""
+    from .text_functions import two_step_format, extract_json
+    from ._utils import classification_reply_is_usable
+
+    n = len(categories)
+
+    def one(text):
+        json_result, error = two_step_format(client, text, categories, max_retries=max_retries,
+                                             json_schema=json_schema,
+                                             thinking_budget=thinking_budget,
+                                             max_output_tokens=two_step_cap(TWO_STEP_JSON_MAX_TOKENS,
+                                                                            thinking_budget))
+        codes = classification_codes(json_result, n) if not error else None
+        named = text.strip().lower() not in ("", "none")
+        if formatter_fallback_fn is not None and (codes is None or (named and not any(codes.values()))):
+            fmt = formatter_fallback_fn(json_result if not error else '{"1":"e"}', text)
+            if classification_reply_is_usable(fmt, n):
+                codes = classification_codes(fmt, n)
+        return codes
+
+    texts = list(dict.fromkeys(canonicals))
+    if workers > 1 and len(texts) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(texts))) as ex:
+            return dict(zip(texts, ex.map(one, texts)))
+    return {t: one(t) for t in texts}
+
+
 def single_call_messages(response_text, categories_str, survey_question="", examples_text="",
                          multi_label=True, system_prompt="", prompt_style="catllm_0.0.97"):
     """The plain single-call prompt, built exactly as classify(saturation=False) builds
@@ -321,7 +480,7 @@ def single_call_messages(response_text, categories_str, survey_question="", exam
 
 def grid_prompts(response_text, categories_str, n_cats, survey_question="", examples_text="",
                  multi_label=True, system_prompt="", json_schema=None, variants=VARIANT_IDS,
-                 categories=None, orders=None, repeats=1, prompt_style=None):
+                 categories=None, orders=None, repeats=1, prompt_style=None, two_step=False):
     """Every prompt in the grid for one response, in grid order (variant, then order,
     then repeat): a list of (key, messages, schema, order), key = (variant, order
     index, repeat). Shared by run_saturation and the batch path, so both send the
@@ -330,7 +489,12 @@ def grid_prompts(response_text, categories_str, n_cats, survey_question="", exam
     prompt_style (classify()'s): v01 is then the single-call prompt in that style
     (single_call_messages), so (v01, original order) is what saturation=False sends.
     With "catllm_0.0.97" this is the same text as v01.json. None keeps v01.json's
-    wording (callers outside classify)."""
+    wording (callers outside classify).
+
+    two_step=True builds two-step step-1 prompts (names, one per line; no schema):
+    with a prompt_style, v01 is the single call's step-1 prompt
+    (two_step_step1_messages, which takes no examples or system prompt, as the
+    single call doesn't); the other variants are rendered with their "names" line."""
     identity = tuple(range(n_cats))
     orders = [identity] if orders is None else [tuple(o) for o in orders]
     if any(o != identity for o in orders) and categories is None:
@@ -340,7 +504,17 @@ def grid_prompts(response_text, categories_str, n_cats, survey_question="", exam
         for oi, order in enumerate(orders):
             shown = categories_str if order == identity else ordered_categories_str(categories, order)
             schema = json_schema if order == identity else reorder_schema(json_schema, order)
-            if vid == "v01" and prompt_style is not None:
+            if two_step:
+                schema = None
+                if vid == "v01" and prompt_style is not None:
+                    from .text_functions import two_step_step1_messages
+                    messages = two_step_step1_messages(response_text, shown, survey_question,
+                                                       multi_label=multi_label)
+                else:
+                    messages = render(vid, response_text, shown, survey_question=survey_question,
+                                      examples_text=examples_text, multi_label=multi_label,
+                                      system_prompt=system_prompt, answer="names")
+            elif vid == "v01" and prompt_style is not None:
                 messages = single_call_messages(
                     response_text, shown, survey_question=survey_question,
                     examples_text=examples_text, multi_label=multi_label,
@@ -360,7 +534,7 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
                    extract_json_fn=None, formatter_fallback_fn=None, variants=VARIANT_IDS,
                    draw_retries=DRAW_RETRIES, retry_delay=1.0, categories=None, orders=None,
                    repeats=1, workers=1, reply_cache=None, creativity=SATURATION_CREATIVITY,
-                   prompt_style=None):
+                   prompt_style=None, two_step=False):
     """Classify one response once per prompt in the grid and combine.
 
     The grid is variants x orders x repeats (see category_orders). orders=None
@@ -376,12 +550,21 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
     error when no draw is usable. reply_cache (a ReplyCache) supplies batch
     replies for the draws' first attempts. creativity is the temperature every
     draw sends; prompt_style sets v01's wording (see grid_prompts).
+
+    two_step=True runs the grid in two phases (see the module docstring): phase 1
+    sends every prompt for category names in plain text; phase 2 reads each reply
+    in code (read_names_reply) and sends only the distinct replies it can't read
+    to step 2 (structure_names_replies, with json_schema in the original order).
+    A draw whose step-1 reply is empty is unusable. stats then also holds
+    "step2_calls", the number of distinct replies that went to step 2.
     """
+    if two_step and reply_cache is not None:
+        raise ValueError("saturation batch mode can't run two-step classification")
     prompts = {key: (messages, schema, order) for key, messages, schema, order in grid_prompts(
         response_text, categories_str, n_cats, survey_question=survey_question,
         examples_text=examples_text, multi_label=multi_label, system_prompt=system_prompt,
         json_schema=json_schema, variants=variants, categories=categories, orders=orders,
-        repeats=repeats, prompt_style=prompt_style)}
+        repeats=repeats, prompt_style=prompt_style, two_step=two_step)}
     grid = list(prompts)
     identity = tuple(range(n_cats))
 
@@ -393,8 +576,16 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
         shown = [categories[i] for i in order]
         return lambda json_result, reply: formatter_fallback_fn(json_result, reply, shown)
 
+    budget = draw_thinking_budget(provider, thinking_budget)
+
     def draw(key):
         messages, schema, order = prompts[key]
+        if two_step:                               # phase 1: the names, in plain text
+            reply, error = client.complete(messages=messages, json_schema=None,
+                                           creativity=creativity, thinking_budget=budget,
+                                           force_json=False, max_retries=max_retries,
+                                           max_output_tokens=two_step_cap(TWO_STEP_NAMES_MAX_TOKENS, budget))
+            return (None if error else (reply or "")), error
         codes, error = _one_draw(client, messages, schema, provider, thinking_budget,
                                  max_retries, json_retries, n_cats, extract_json_fn,
                                  formatter_for(order), reply_cache=reply_cache,
@@ -421,6 +612,25 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
         if retry_delay:
             time.sleep(retry_delay * (attempt + 1))
         send(failed)
+    stats_extra = {}
+    if two_step:                                   # phase 2: structure the replies
+        replies = codes
+        codes, canon = {}, {}
+        for key in grid:
+            if errors[key]:
+                codes[key] = None
+                continue
+            codes[key], canon[key] = read_names_reply(replies[key], categories or [
+                str(k + 1) for k in range(n_cats)], prompts[key][2])
+        todo = [canon[k] for k in canon if codes[k] is None and canon[k] is not None]
+        structured = structure_names_replies(
+            client, todo, categories or [str(k + 1) for k in range(n_cats)],
+            json_schema=json_schema, max_retries=max_retries, thinking_budget=budget,
+            formatter_fallback_fn=formatter_fallback_fn, workers=workers) if todo else {}
+        for key in canon:
+            if codes[key] is None and canon[key] is not None:
+                codes[key] = structured.get(canon[key])
+        stats_extra["step2_calls"] = len(structured)
     draws = [codes[key] for key in grid]       # (v01, original order) first when present
     detail = {draw_id(*key): (None if codes[key] is None else
                               "".join(str(int(codes[key].get(str(k), 0))) for k in range(1, n_cats + 1)))
@@ -428,7 +638,7 @@ def run_saturation(client, response_text, categories_str, n_cats, survey_questio
     errors = [f"{draw_id(*key)}: {errors[key]}" for key in grid if errors[key]]
     final, shares, n = combine_draws(draws, n_cats, multi_label)
     stats = {"draws": n, "shares": shares, "failed": len(errors), "planned": len(grid),
-             "detail": detail}
+             "detail": detail, **stats_extra}
     if final is None:
         return '{"1":"e"}', "saturation: no usable draw (" + "; ".join(errors[:3]) + ")", stats
     return json.dumps({k: str(v) for k, v in final.items()}), None, stats

@@ -154,10 +154,27 @@ def test_safety_saves_hold_proportions(tmp_path):
     assert any(c.startswith("saturation_draws_") for c in part.columns)
 
 
-def test_two_step_from_a_model_option_is_refused():
-    with pytest.raises(ValueError, match="two-step"):
-        _capture(models=[("gpt-4o-mini", "openai", "k", {"two_step_classify": True})],
-                 saturation=True, saturation_variants=["v01"])
+def test_two_step_from_a_model_option_runs_two_phases():
+    sent = []
+
+    def fake_complete(self, messages, **k):
+        content = messages[-1]["content"]
+        if content.startswith("Reply with exactly"):
+            return REPLY, None
+        sent.append((content, k))
+        return "Partner", None                          # step 1: names, read in code
+
+    with patch("cat_stack._providers.UnifiedLLMClient.complete", fake_complete):
+        out = catstack.classify(input_data=[TEXT], categories=CATS, description=Q,
+                                models=[("gpt-4o-mini", "openai", "k", {"two_step_classify": True})],
+                                check_verbosity=False, add_other=False, json_retries=0,
+                                json_formatter=False, saturation=True,
+                                saturation_variants=["v01", "v02"])
+    assert len(sent) == 2                                # no step-2 call needed
+    assert all(k["json_schema"] is None and k["force_json"] is False for _, k in sent)
+    assert "Read this text response" in sent[0][0]       # v01: the single call's step 1
+    assert "names" in sent[1][0]                         # v02: its "names" answer line
+    assert out["category_1"].iloc[0] == pytest.approx(1.0)
 
 
 def test_several_models_refuse_consensus_options():

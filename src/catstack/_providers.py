@@ -659,6 +659,13 @@ def apply_model_params(
         think_value = _ollama_think_value(model, thinking_budget)
         if think_value is not None:
             payload["think"] = think_value
+            # cat-stack calls Ollama's OpenAI-compatible /v1 endpoint, which
+            # ignores `think` (Ollama 0.34, 2026-12-01: qwen3:0.6b still wrote
+            # ~1,100 characters of reasoning with think=false) but honors
+            # `reasoning_effort`. Send both: `think` for the native API,
+            # `reasoning_effort` for /v1 ("none" turns thinking off).
+            payload["reasoning_effort"] = ("none" if think_value is False
+                                           else "high" if think_value is True else think_value)
         return payload
 
     if provider in ("huggingface", "huggingface-together"):
@@ -1451,6 +1458,10 @@ class UnifiedLLMClient:
             messages: List of message dicts with 'role' and 'content'
             max_retries: Maximum retry attempts
             initial_delay: Initial delay for exponential backoff
+            max_output_tokens: Ollama only: cap the reply's length (max_tokens,
+                Ollama's num_predict). A small local model can loop on a plain-
+                text answer until the context fills; the cap ends it. Ignored
+                for other providers.
 
         Returns:
             tuple: (response_text, error_message)
@@ -1587,6 +1598,7 @@ class UnifiedLLMClient:
         force_json: bool = True,
         max_retries: int = 5,
         initial_delay: float = 2.0,
+        max_output_tokens: int = None,
     ) -> tuple[str, str | None]:
         """
         Make a completion request to the LLM provider.
@@ -1626,6 +1638,8 @@ class UnifiedLLMClient:
 
         headers = self._get_headers()
         payload = self._build_payload(messages, json_schema, creativity, thinking_budget=thinking_budget, force_json=force_json)
+        if max_output_tokens and self.provider == "ollama":
+            payload["max_tokens"] = int(max_output_tokens)
 
         # If a previous call on this client already discovered the endpoint
         # rejects response_format (persistent 502s, etc.), drop it before

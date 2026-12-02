@@ -5,5 +5,7 @@
   "categorize": "Place this survey response \"{response_text}\" into the categories below that apply:",
   "categorize_single": "Place this survey response \"{response_text}\" into the single most appropriate category below:",
   "json": "Format your work as JSON: use the number belonging to each category as the key, with a value of 1 if the category is present and 0 if it is not present.",
-  "json_single": "Format your answer as JSON, using the category number as the key: \"1\" for the single best matching category and \"0\" for all others."
+  "json_single": "Format your answer as JSON, using the category number as the key: \"1\" for the single best matching category and \"0\" for all others.",
+  "names": "Output ONLY the names of the categories that are present, one per line, with no numbers, reasoning, or JSON. If none are present, output the single word: None",
+  "names_single": "Output ONLY the name of the single best matching category, with no number, reasoning, or JSON."
 }

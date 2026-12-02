@@ -26,6 +26,8 @@ __all__ = [
     "extract_json",
     "validate_classification_json",
     "ollama_two_step_classify",
+    "two_step_step1_messages",
+    "two_step_format",
     "explore_corpus",
     "explore_common_categories",
     # Internal utilities used by other modules
@@ -172,6 +174,121 @@ def validate_classification_json(json_str: str, num_categories: int) -> tuple[bo
     from ._utils import validate_classification_json as _validate
     return _validate(json_str, num_categories)
 
+TWO_STEP_SYSTEM = "You are an expert at categorizing text. You read a response and pick the categories that apply."
+
+
+def two_step_step1_messages(response_text, categories_str, survey_question="", multi_label=True):
+    """Step 1 of two-step classification: the response, the numbered categories, and
+    a request for the names of the categories that apply, one per line (no JSON).
+    multi_label=False asks for the one best category's name instead."""
+    survey_context = f"Context: {survey_question}." if survey_question else ""
+    # Weak models (local Ollama, lower-tier API models) can't reliably produce
+    # per-category YES/NO output OR strict JSON in one shot.  Ask for the
+    # simplest possible output — just the names of the applicable categories,
+    # one per line — and let step 2 (or the fine-tuned formatter) slot those
+    # names into the indexed JSON schema.
+    if multi_label:
+        ask = "Decide which of these categories apply to the response:"
+        answer = """Output ONLY the names of the categories that apply, one per line.
+Write nothing else — no numbering, no reasoning, no JSON, no markdown.
+If none apply, write the single word: None"""
+    else:
+        ask = "Decide which one of these categories fits the response best:"
+        answer = """Output ONLY the name of the single best-fitting category.
+Write nothing else — no numbering, no reasoning, no JSON, no markdown."""
+    return [
+        {"role": "system", "content": TWO_STEP_SYSTEM},
+        {"role": "user", "content": f"""{survey_context}
+
+Read this text response:
+
+"{response_text}"
+
+{ask}
+
+{categories_str}
+
+{answer}"""},
+    ]
+
+
+def two_step_format(client, step1_reply, categories, max_retries=5, json_schema=None,
+                    creativity=0.1, thinking_budget=None, max_output_tokens=None):
+    """Step 2 of two-step classification: turn a list of category names into the
+    indexed JSON object ({"1": "0"/"1", ...}, original category numbers).
+
+    Returns (json_string, error or None). json_schema, when given, is enforced on
+    providers that take one; thinking_budget is passed to the client as is;
+    max_output_tokens caps the reply on Ollama (see UnifiedLLMClient.complete).
+    """
+    num_categories = len(categories)
+    example_json = json.dumps({str(i): "0" for i in range(1, num_categories + 1)})
+    # Numbered category list — the formatter maps each name in step1_reply back to
+    # its position in the original list.
+    numbered_categories = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(categories))
+    step2_reply = None
+    for attempt in range(max_retries):
+        step2_messages = [
+            {
+                "role": "system",
+                "content": "You convert a list of category names to a JSON object marking which categories were selected. Output ONLY valid JSON, nothing else."
+            },
+            {
+                "role": "user",
+                "content": f"""Categories (numbered 1 to {num_categories}):
+{numbered_categories}
+
+Selected categories (the names that were chosen — may be a subset, all, or none):
+{step1_reply}
+
+Output a JSON object where each key is a category number ("1" through "{num_categories}")
+and each value is "1" if that category appears in the selected list, "0" if not.
+
+Rules:
+- Output ONLY a JSON object, no other text
+- Include ALL {num_categories} categories as keys
+- Match by category name (allow partial / case-insensitive matches)
+- If the selected list says "None" or is empty, all values are "0"
+
+Example format:
+{example_json}
+
+Your JSON output:"""
+            }
+        ]
+        kwargs = {} if thinking_budget is None else {"thinking_budget": thinking_budget}
+        if max_output_tokens:
+            kwargs["max_output_tokens"] = max_output_tokens
+        step2_reply, step2_error = client.complete(
+            messages=step2_messages,
+            json_schema=json_schema,
+            creativity=creativity,  # low temperature for a formatting task
+            **kwargs,
+        )
+        if step2_error:
+            if attempt < max_retries - 1:
+                continue
+            return '{"1":"e"}', f"Step 2 failed: {step2_error}"
+
+        extracted = extract_json(step2_reply)
+        is_valid, normalized = validate_classification_json(extracted, num_categories)
+        if is_valid:
+            return json.dumps(normalized), None
+
+        # If invalid, try again with more explicit instructions
+        if attempt < max_retries - 1:
+            step1_reply = f"""Previous attempt produced invalid JSON.
+
+Original classification:
+{step1_reply}
+
+Please be more careful to output EXACTLY {num_categories} categories numbered 1 through {num_categories}."""
+
+    # All retries exhausted - try to salvage what we can
+    extracted = extract_json(step2_reply) if step2_reply else '{"1":"e"}'
+    return extracted, f"JSON validation failed after {max_retries} attempts"
+
+
 def ollama_two_step_classify(
     client,
     response_text: str,
@@ -205,125 +322,17 @@ def ollama_two_step_classify(
               pass it to the fine-tuned formatter even when step-2 produced
               syntactically valid (but semantically empty) JSON.
     """
-    num_categories = len(categories)
-    survey_context = f"Context: {survey_question}." if survey_question else ""
-
-    # ==========================================================================
-    # Step 1: Classification (simple list of applicable categories)
-    # ==========================================================================
-    # Weak models (local Ollama, lower-tier API models) can't reliably produce
-    # per-category YES/NO output OR strict JSON in one shot.  Ask for the
-    # simplest possible output — just the names of the applicable categories,
-    # one per line — and let the fine-tuned formatter (or step 2) slot those
-    # names into the indexed JSON schema.
-    step1_messages = [
-        {
-            "role": "system",
-            "content": "You are an expert at categorizing text. You read a response and pick the categories that apply."
-        },
-        {
-            "role": "user",
-            "content": f"""{survey_context}
-
-Read this text response:
-
-"{response_text}"
-
-Decide which of these categories apply to the response:
-
-{categories_str}
-
-Output ONLY the names of the categories that apply, one per line.
-Write nothing else — no numbering, no reasoning, no JSON, no markdown.
-If none apply, write the single word: None"""
-        }
-    ]
-
     step1_reply, step1_error = client.complete(
-        messages=step1_messages,
-        json_schema=None,  # No JSON requirement for step 1
+        messages=two_step_step1_messages(response_text, categories_str, survey_question),
+        json_schema=None,
         creativity=creativity,
+        force_json=False,  # step 1 answers in plain text (names, one per line)
     )
-    # Preserve the original step-1 text; the retry loop below overwrites
-    # step1_reply with error context, but callers need the raw output so the
-    # fine-tuned formatter can extract the true classification signal from it
-    # even when step-2 later produces valid-but-all-zero JSON.
-    original_step1_reply = step1_reply
-
     if step1_error:
         return '{"1":"e"}', "", f"Step 1 failed: {step1_error}"
 
-    # ==========================================================================
-    # Step 2: JSON Formatting with validation and retry
-    # ==========================================================================
-    example_json = json.dumps({str(i): "0" for i in range(1, num_categories + 1)})
-
-    # Numbered category list for step 2 — the formatter needs to map each
-    # name in step1_reply back to its position in the original list.
-    numbered_categories = "\n".join(
-        f"{i + 1}. {c}" for i, c in enumerate(categories)
-    )
-
-    for attempt in range(max_retries):
-        step2_messages = [
-            {
-                "role": "system",
-                "content": "You convert a list of category names to a JSON object marking which categories were selected. Output ONLY valid JSON, nothing else."
-            },
-            {
-                "role": "user",
-                "content": f"""Categories (numbered 1 to {num_categories}):
-{numbered_categories}
-
-Selected categories (the names that were chosen — may be a subset, all, or none):
-{step1_reply}
-
-Output a JSON object where each key is a category number ("1" through "{num_categories}")
-and each value is "1" if that category appears in the selected list, "0" if not.
-
-Rules:
-- Output ONLY a JSON object, no other text
-- Include ALL {num_categories} categories as keys
-- Match by category name (allow partial / case-insensitive matches)
-- If the selected list says "None" or is empty, all values are "0"
-
-Example format:
-{example_json}
-
-Your JSON output:"""
-            }
-        ]
-
-        step2_reply, step2_error = client.complete(
-            messages=step2_messages,
-            json_schema=None,  # step 2 parses free text; the formatter handles the rest
-            creativity=0.1,  # Low temperature for formatting task
-        )
-
-        if step2_error:
-            if attempt < max_retries - 1:
-                continue
-            return '{"1":"e"}', original_step1_reply, f"Step 2 failed: {step2_error}"
-
-        # Extract and validate JSON
-        extracted = extract_json(step2_reply)
-        is_valid, normalized = validate_classification_json(extracted, num_categories)
-
-        if is_valid:
-            return json.dumps(normalized), original_step1_reply, None
-
-        # If invalid, try again with more explicit instructions
-        if attempt < max_retries - 1:
-            step1_reply = f"""Previous attempt produced invalid JSON.
-
-Original classification:
-{step1_reply}
-
-Please be more careful to output EXACTLY {num_categories} categories numbered 1 through {num_categories}."""
-
-    # All retries exhausted - try to salvage what we can
-    extracted = extract_json(step2_reply) if step2_reply else '{"1":"e"}'
-    return extracted, original_step1_reply, f"JSON validation failed after {max_retries} attempts"
+    json_result, error = two_step_format(client, step1_reply, categories, max_retries=max_retries)
+    return json_result, step1_reply, error
 
 
 # =============================================================================
