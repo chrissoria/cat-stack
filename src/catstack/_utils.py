@@ -442,7 +442,7 @@ Your JSON output:"""
 
         step2_reply, step2_error = client.complete(
             messages=step2_messages,
-            json_schema=None,  # Ollama doesn't support strict schema anyway
+            json_schema=None,  # step 2 parses free text; the formatter handles the rest
             creativity=0.1,  # Low temperature for formatting task
         )
 

@@ -1234,8 +1234,14 @@ class UnifiedLLMClient:
         }
 
         # Structured output
-        # Ollama, HuggingFace, and Mistral only support json_object mode, not strict json_schema
-        if json_schema and self.provider not in ["ollama", "huggingface", "huggingface-together", "mistral"]:
+        # HuggingFace and Mistral only support json_object mode, not strict json_schema.
+        # Ollama (>= 0.5) enforces a json_schema through its OpenAI-compatible
+        # endpoint; without it, small local models often key the reply by category
+        # name ("Partner": 1) instead of number, which can't be scored. An Ollama that
+        # rejects the schema drops back to json_object (see complete()).
+        _schema_ok = self.provider not in ["ollama", "huggingface", "huggingface-together", "mistral"] or (
+            self.provider == "ollama" and not getattr(self, "_ollama_no_json_schema", False))
+        if json_schema and _schema_ok:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
@@ -1245,7 +1251,7 @@ class UnifiedLLMClient:
                 }
             }
         elif json_schema:
-            # Ollama/HuggingFace - use json_object mode
+            # HuggingFace/Mistral, or an Ollama without schema support - use json_object mode
             payload["response_format"] = {"type": "json_object"}
         elif force_json:
             # No schema but force JSON output
@@ -1667,6 +1673,21 @@ class UnifiedLLMClient:
                 # Check for HTTP errors
                 if response.status_code == 400:
                     error_text = response.text.lower()
+                    # An Ollama without json_schema support: step down to json_object
+                    # (cached on the client) before dropping structured output entirely.
+                    _rf = payload.get("response_format")
+                    if (self.provider == "ollama" and isinstance(_rf, dict)
+                            and _rf.get("type") == "json_schema"
+                            and ("response_format" in error_text or "json_schema" in error_text
+                                 or "schema" in error_text)):
+                        if not getattr(self, "_warned_ollama_no_json_schema", False):
+                            print(f"\n[CatLLM] This Ollama does not accept a JSON schema for "
+                                  f"'{self.model}'; using JSON mode instead (Ollama >= 0.5 "
+                                  "supports schemas).\n")
+                            self._warned_ollama_no_json_schema = True
+                        self._ollama_no_json_schema = True
+                        payload["response_format"] = {"type": "json_object"}
+                        continue
                     # If the model doesn't support structured outputs (json_object/json_schema),
                     # retry without response_format. The prompt still asks for JSON and
                     # extract_json() will parse it from the free-text response.

@@ -2818,6 +2818,8 @@ def classify_ensemble(
 
     # Prepare model configurations
     print(f"Validating {len(models)} model configuration(s)...")
+    if saturation and two_step_classify is None:
+        two_step_classify = False   # Ollama's default two-step doesn't run in the grid
     model_configs = prepare_model_configs(
         models,
         auto_download=auto_download,
@@ -3129,8 +3131,8 @@ Categorize {cove_noun} {cove_categorize}:
         if _two_step:
             raise ValueError(
                 "saturation=True can't run two-step classification, which is on for "
-                + ", ".join(_two_step) + " (two_step_classify, or Ollama's default). "
-                "Pass two_step_classify=False to classify with the saturation grid.")
+                + ", ".join(_two_step) + " (two_step_classify in its options). "
+                "Remove it to classify with the saturation grid.")
         if len(model_configs) > 1:
             if embedding_tiebreaker_state is not None:
                 raise ValueError(

@@ -267,7 +267,8 @@ def classify(
             thinking_budget, retries, safety saves, pilot_test and fail_strategy
             apply. Text input only. Not combinable with chain_of_thought,
             chain_of_verification, step_back_prompt, context_prompt,
-            categories_per_call or two-step classification; with several models,
+            categories_per_call or two-step classification (Ollama's default
+            two-step is turned off; asking for it raises); with several models,
             category_k_consensus is the mean of their proportions, so
             consensus_threshold and embedding_tiebreaker don't apply. batch_mode
             works with one Anthropic model (see batch_mode). Default False.
@@ -547,6 +548,12 @@ def classify(
                 "saturation=True can't be combined with " + ", ".join(_sat_conflicts)
                 + ". The saturation prompt variants cover the plain classification prompt only."
             )
+        # Ollama models default to two-step classification, a different call flow
+        # the grid can't use: with saturation, unless two-step was asked for (which
+        # raised above, or raises per model in classify_ensemble), every model
+        # classifies in one call per draw.
+        if two_step_classify is None:
+            two_step_classify = False
         from .text_functions_ensemble import _detect_input_type as _sat_detect
         _sat_type = _sat_detect(input_data)
         if _sat_type in ("pdf", "image"):
