@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cat-stack"
 dynamic = ["version"]
-description = "Domain-agnostic text, image, PDF, and DOCX classification engine powered by LLMs"
+description = "Classify text, images, PDFs, and DOCX files into your own categories with LLMs, from cloud providers or local models through Ollama"
 readme = "README.md"
 requires-python = ">=3.8"
 license = "GPL-3.0-or-later"
@@ -46,6 +46,7 @@ agent = ["cat-claws[claude]>=0.3.3"]
 codex-agent = ["cat-claws[codex]>=0.3.3"]
 
 [project.urls]
+Homepage = "https://catllm.com"
 Documentation = "https://github.com/chrissoria/cat-stack#readme"
 Issues = "https://github.com/chrissoria/cat-stack/issues"
 Source = "https://github.com/chrissoria/cat-stack"

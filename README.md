@@ -2,7 +2,7 @@
 
 **Domain-agnostic text, image, and PDF classification engine powered by LLMs.**
 
-`cat-stack` is the shared base package for the [CatLLM](https://github.com/chrissoria/cat-llm) ecosystem. It provides the core classification, extraction, exploration, and summarization engine that all domain-specific CatLLM packages build on.
+`cat-stack` is the shared base package for the [CatLLM](https://catllm.com) ecosystem ([source](https://github.com/chrissoria/cat-llm)). It provides the core classification, extraction, exploration, and summarization engine that all domain-specific CatLLM packages build on.
 
 ## Installation
 
