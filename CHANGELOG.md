@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-12-16
+
+### Changed
+- **Nothing large is downloaded by default.** With an Ollama model or
+  `two_step_classify=True`, `classify()` used to install the JSON formatter's
+  packages (about 1.5 GB) and download its model (about 1 GB) without asking. It
+  now uses the formatter only if both are already on the computer, and otherwise
+  leaves it off and says so. `json_formatter=True` downloads and uses it. Without
+  it, replies that cannot be read are marked as failed instead of repaired.
+- The question asked after a malformed reply from other models now mentions the
+  model download, and pressing Enter means no when anything has to be downloaded.
+
 ## [2.9.0] - 2026-12-16
 
 ### Added

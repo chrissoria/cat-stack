@@ -377,20 +377,20 @@ def classify(
             - True: Eagerly load + use the formatter (implicit consent for
               the ~1.5 GB dependency install if needed).
             - False: Disabled — malformed rows stay as failures.
-            - None (default): Auto-prompt on first malformed row. If
-              dependencies are installed, asks "Use the formatter for this
-              run? (Y/n)"; if not, asks "Download deps (~1.5 GB) and use
-              the formatter? (Y/n)". Non-TTY contexts (CI, batch scripts)
-              decline silently and print a one-time suggestion.
-            Auto-enabled when two_step_classify is True (or when any model in
-            `models` uses the Ollama provider).
+            - None (default): Never downloads anything by itself. Asks on
+              the first malformed row; if the packages (~1.5 GB) or the model
+              (~1 GB) would have to be downloaded, the answer defaults to no.
+              Non-TTY contexts (CI, batch scripts) decline silently and print
+              a one-time suggestion. With two_step_classify=True or an Ollama
+              model it does not ask: the formatter is used if it is already
+              installed, and is off otherwise.
         two_step_classify (bool): Split classification into two LLM calls:
             (1) natural-language reasoning, then (2) JSON formatting.  More
             reliable for weaker models — local Ollama models, but also lower-
             tier API models (gpt-4o-mini, claude-haiku, gemini-flash) that
             struggle to produce strict per-category JSON in a single shot.
             When enabled, the raw step-1 reasoning is routed through the
-            fine-tuned JSON formatter (json_formatter is auto-enabled).
+            fine-tuned JSON formatter, if it is installed (see json_formatter).
             Default None: auto-enable for Ollama models, disable otherwise.
             Set True to force it on any provider; False to disable for Ollama.
             Per-model override is also supported via the 4-tuple options dict:
@@ -798,23 +798,23 @@ def classify(
     if creativity is None and _uses_ollama_provider():
         creativity = 0.0
 
-    if json_formatter is None:
-        if two_step_classify is True:
-            json_formatter = True
+    # With two-step classification or an Ollama model, the default turns the
+    # formatter on if it is already on this computer. It never installs or
+    # downloads anything by default (about 1.5 GB of packages and a 1 GB model).
+    if json_formatter is None and (two_step_classify is True or _uses_ollama_provider()):
+        from ._formatter import formatter_is_local
+        json_formatter = formatter_is_local()
+        if json_formatter:
             print(
-                "\n[CatLLM] two_step_classify=True — auto-enabling JSON formatter\n"
-                "  (the formatter receives the step-1 reasoning text and is what\n"
-                "  makes the two-step path actually more accurate than one-shot).\n"
-                "  Pass json_formatter=False to opt out."
+                "\n[CatLLM] Using the JSON formatter fallback for malformed replies\n"
+                "  (already installed). Pass json_formatter=False to opt out."
             )
         else:
-            json_formatter = _uses_ollama_provider()
-            if json_formatter:
-                print(
-                    "\n[CatLLM] Ollama detected — auto-enabling JSON formatter fallback\n"
-                    "  (small local models more often emit malformed JSON).\n"
-                    "  Pass json_formatter=False to opt out."
-                )
+            print(
+                "\n[CatLLM] The JSON formatter fallback is off: it needs a one-time\n"
+                "  download of about 2.5 GB. Rows whose reply cannot be read are marked\n"
+                "  as failed. Pass json_formatter=True to download and use it."
+            )
 
     # The formatter MODEL is loaded lazily on the first parse failure (saves
     # ~1 GB RAM + load time when no rows actually need rescuing). The dep
@@ -822,7 +822,7 @@ def classify(
     # and lets us cleanly disable the formatter if deps can't be installed.
     #
     # Three states for `json_formatter` at this point:
-    #   True  → explicit (or Ollama/two_step inferred) opt-in. Eager dep
+    #   True  → explicit opt-in, or already installed (Ollama/two_step). Eager dep
     #           check + state with `_consent="approved"`. Existing behavior.
     #   False → explicit opt-out. No formatter_state, formatter never runs.
     #   None  → fell through the auto-enable checks above. Auto-mode: build a

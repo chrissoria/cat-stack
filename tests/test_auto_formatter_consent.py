@@ -70,8 +70,9 @@ class TestPromptFormatterConsent:
     @patch("cat_stack._formatter._check_dependencies_installed", return_value=True)
     @patch("builtins.input", return_value="")
     def test_tty_empty_defaults_to_yes(self, _input, _deps, _tty):
-        """Default is Y (capital Y); pressing Enter should approve."""
-        assert _prompt_formatter_consent("a-model") == "approved"
+        """Enter approves when nothing has to be downloaded."""
+        with patch("cat_stack._formatter._is_model_cached", return_value=True):
+            assert _prompt_formatter_consent("a-model") == "approved"
 
     @patch("sys.stdin.isatty", return_value=True)
     @patch("cat_stack._formatter._check_dependencies_installed", return_value=True)

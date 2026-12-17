@@ -4,8 +4,9 @@ JSON formatter fallback for CatLLM.
 Uses a fine-tuned Qwen2.5-0.5B model to convert messy LLM classification
 output into valid cat-llm JSON format: {"1":"0","2":"1",...}
 
-The formatter is opt-in via json_formatter=True on classify(). It only runs
-when extract_json() produces invalid output — zero cost on the happy path.
+The formatter is opt-in via json_formatter=True on classify(). Nothing is
+installed or downloaded unless the user passes True or answers "y" to a prompt.
+It only runs when extract_json() produces invalid output — zero cost on the happy path.
 
 Requires: pip install cat-llm[formatter]
 """
@@ -116,7 +117,9 @@ def _prompt_formatter_consent(model_label: str = "the current model") -> str:
             )
         return "declined"
 
-    if deps_installed:
+    # Enter means yes only when nothing has to be downloaded.
+    nothing_to_download = deps_installed and _is_model_cached()
+    if nothing_to_download:
         prompt = (
             f"\n[CatLLM] {model_label} produced malformed JSON on the first row.\n"
             "  The JSON formatter can re-format the model's prose output\n"
@@ -124,14 +127,22 @@ def _prompt_formatter_consent(model_label: str = "the current model") -> str:
             "    Cost: ~1 GB RAM (one-time load).\n"
             "  Use the formatter for this run? (Y/n): "
         )
+    elif deps_installed:
+        prompt = (
+            f"\n[CatLLM] {model_label} produced malformed JSON on the first row.\n"
+            "  The JSON formatter can re-format the model's prose output\n"
+            "  into valid catstack JSON for this and subsequent rows.\n"
+            "    Cost: ~1 GB model download + ~1 GB RAM (one-time load).\n"
+            "  Download the model and use the formatter? (y/N): "
+        )
     else:
         prompt = (
             f"\n[CatLLM] {model_label} produced malformed JSON on the first row.\n"
             "  The JSON formatter can re-format the model's prose output\n"
             "  into valid catstack JSON for this and subsequent rows.\n"
             "    Cost: ~1.5 GB download (transformers + torch + accelerate)\n"
-            "         + ~1 GB RAM (one-time load).\n"
-            "  Download deps and use the formatter? (Y/n): "
+            "         + ~1 GB model download + ~1 GB RAM (one-time load).\n"
+            "  Download both and use the formatter? (y/N): "
         )
 
     try:
@@ -140,7 +151,7 @@ def _prompt_formatter_consent(model_label: str = "the current model") -> str:
         print("\n[CatLLM] No input received — skipping formatter.")
         return "declined"
 
-    if answer in ("", "y", "yes"):
+    if answer in ("y", "yes") or (answer == "" and nothing_to_download):
         if not deps_installed:
             if not _install_dependencies(verbose=True):
                 print("[CatLLM] Continuing without formatter.")
@@ -205,6 +216,13 @@ def _is_model_cached() -> bool:
         return result is not None and not isinstance(result, type(None))
     except Exception:
         return False
+
+
+def formatter_is_local() -> bool:
+    """True if the formatter can run with nothing to install or download: its
+    Python packages and its model are both already on this computer. Does not
+    import torch."""
+    return _deps_on_disk() and _is_model_cached()
 
 
 def ensure_formatter_available() -> bool:
