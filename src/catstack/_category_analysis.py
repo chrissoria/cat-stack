@@ -8,45 +8,206 @@ such as detecting whether an "Other" catch-all category exists.
 import json
 import re
 
-from .text_functions import UnifiedLLMClient, detect_provider
+from .text_functions import NONE_MAY_APPLY_LINE, UnifiedLLMClient, detect_provider
 
 __all__ = ["has_other_category", "check_category_verbosity"]
 
-# Max words for a category to be checked against broad phrase patterns.
-# Real catch-all categories are short ("Other", "None of the above", "Does not fit").
-# Longer categories using these words ("Does not fit the clinical profile") are
-# specific descriptive labels, not catch-alls.
-_MAX_HEURISTIC_WORDS = 4
+# ---------------------------------------------------------------------------
+# Catch-all detection. Rules only, no model call: the answer decides how many
+# output columns a run has, so it must not vary by model or by run.
+#
+# Each label gets one of three verdicts:
+#   "yes"   - clearly a catch-all ("Other", "Other reasons", "Misc.", "Otro")
+#   "maybe" - might be one ("Other housing reasons", "Family or other")
+#   "no"    - an ordinary category ("Significant other", "No friends")
+# A missed catch-all gives the model two overlapping ones, which is worse than
+# not adding one, so automatic addition treats "maybe" as "yes".
+# ---------------------------------------------------------------------------
 
-# Tier 1: Anchored patterns — safe at any category length.
-# These only match when the keyword IS the category label itself (or its prefix).
-_ANCHORED_PATTERNS = [
-    re.compile(r"^other\s*$", re.IGNORECASE),           # exact "Other"
-    re.compile(r"^other\s*[:(]", re.IGNORECASE),         # "Other: ...", "Other (..."
-    re.compile(r"^n/?a\s*$", re.IGNORECASE),             # exact "N/A", "NA"
-    re.compile(r"^miscellaneous\s*$", re.IGNORECASE),    # exact "Miscellaneous"
-    re.compile(r"^catch[\s-]?all\s*$", re.IGNORECASE),  # exact "catch-all"
-    # Sentiment/opinion contexts — "Neutral" serves as the ambivalent catch-all
-    re.compile(r"^neutral\s*$", re.IGNORECASE),          # exact "Neutral"
-    re.compile(r"^neutral\s*[:(]", re.IGNORECASE),       # "Neutral: ...", "Neutral (..."
-    # Other common ambivalent labels
-    re.compile(r"^ambiguous\s*$", re.IGNORECASE),        # exact "Ambiguous"
-    re.compile(r"^ambiguous\s*[:(]", re.IGNORECASE),     # "Ambiguous: ..."
-    re.compile(r"^unclear\s*$", re.IGNORECASE),          # exact "Unclear"
-    re.compile(r"^unclassified\s*$", re.IGNORECASE),     # exact "Unclassified"
-    re.compile(r"^unknown\s*$", re.IGNORECASE),          # exact "Unknown"
-]
+# Nouns that leave "other" generic: "Other reasons", "Any other response".
+_GENERIC = (
+    r"(?:reasons?|responses?|answers?|categor(?:y|ies)|topics?|themes?|types?|"
+    r"kinds?|issues?|factors?|things?|comments?|mentions?|options?|codes?|"
+    r"causes?|explanations?|concerns?|subjects?|content|stuff)"
+)
+_CATCH_ALL_LABEL = re.compile(
+    r"^(?:"
+    rf"(?:(?:any|all|some|the)\s+)?others?(?:\s+{_GENERIC})?(?:\s+not (?:listed|mentioned|covered|specified))?"
+    r"|(?:something|anything|everything|someone|somewhere) else"
+    r"|misc|miscellaneous|miscellany|catch[\s-]?all|residual(?: category)?|leftovers?"
+    r"|n/?a|not applicable|unknown|unclear|ambiguous|neutral"
+    r"|un(?:classified|classifiable|categori[sz]ed|categori[sz]able|coded|codeable|codable)"
+    r"|not (?:clear|categori[sz]able|classifiable|codeable|codable|listed|covered|elsewhere classified)(?: above| here)?"
+    r"|(?:none|neither)(?: of (?:the|these|those)(?: \w+){0,2})?(?: (?:above|apply|applies|fit|fits|listed))?"
+    r"|no (?:category|categories|code|codes|theme|themes) (?:apply|applies|fits?|match(?:es)?)"
+    r"|(?:does not|doesn't|do not|don't|did not|didn't) (?:fit|match)(?: (?:any|anywhere|elsewhere|here|above|in|into|of|the|these|other|categor(?:y|ies)))*"
+    # the same idea in other languages (exact labels only)
+    r"|otr[oa]s?|ningun[oa](?: de (?:las|los) anteriores)?|autres?|aucun(?:e)?(?: des (?:réponses )?ci-dessus)?"
+    r"|sonstiges?|sonstige|andere|outr[oa]s?|nenhum(?:a)?(?: das anteriores)?|altr[oaie]"
+    r"|其他|其它|その他|기타|другое|أخرى"
+    r")$",
+    re.IGNORECASE,
+)
+# A label that starts or ends with "other" without matching the above. Checked
+# on short labels only; a long one ending in "others" is a definition.
+_MAX_EDGE_WORDS = 6
+_OTHER_AT_EDGE = re.compile(r"^(?:any |all )?others?\b|\bothers?$", re.IGNORECASE)
+# Ordinary labels that end in "other(s)".
+_NOT_RESIDUAL = re.compile(
+    r"(?:\b(?:significant|each|one an?|one|an)\s*others?|"
+    r"^\w+(?:ing|s)?\s+(?:\w+\s+)?others)$"
+    r"|^other[- ](?:oriented|directed|focused|regarding)\b",
+    re.IGNORECASE,
+)
+# Definitions that describe a catch-all whatever the label says.
+_CATCH_ALL_DEFINITION = re.compile(
+    r"(?:not|n't|neither|never|none|cannot|nothing)\b[^.;]{0,40}?"
+    r"\b(?:fit|fits|match(?:es)?|cover(?:ed)?|captur(?:e|ed)|belongs?|includ(?:e|ed)|encompass(?:ed)?|address(?:ed)?|listed|described|mentioned|falls?|of)\b"
+    r"[^.;]{0,30}?\b(?:(?:any|the)(?: of)?(?: the)? (?:above|others?|listed|specific|previous)|"
+    r"(?:other|above|listed|previous|specific) (?:categor|code|theme|option)|"
+    r"categories above|codes above|above(?=\s*(?:$|[.,;)\]]))|elsewhere)",
+    re.IGNORECASE,
+)
+_LIST_NUMBER = re.compile(r"^\s*(?:\(?\d{1,3}[.):]|[-*•])\s+")
 
-# Tier 2: Phrase patterns — only applied to short categories (≤ _MAX_HEURISTIC_WORDS).
-# Multi-word phrases that clearly signal a catch-all when they dominate the category name.
-_SHORT_ONLY_PATTERNS = [
-    re.compile(r"\bnone of the above\b", re.IGNORECASE),
-    re.compile(r"\bdoes not fit\b", re.IGNORECASE),
-    re.compile(r"\bdoesn't fit\b", re.IGNORECASE),
-    re.compile(r"\bnot applicable\b", re.IGNORECASE),
-    re.compile(r"\bnone apply\b", re.IGNORECASE),
-    re.compile(r"\bnone of these\b", re.IGNORECASE),
-]
+
+def _catch_all_verdict(category) -> str:
+    """"yes", "maybe" or "no": is this one category a catch-all?"""
+    text = str(category).replace("’", "'").replace("_", " ")
+    text = re.sub(r"\s+", " ", _LIST_NUMBER.sub("", text)).strip().strip("\"'*").strip()
+    # The label ends at the first colon, parenthesis, spaced dash or full stop.
+    parts = re.split(r"\s*(?:[:：(\[]|\s[-–—]\s|[–—]|\.(?:\s|$))", text, maxsplit=1)
+    label = parts[0].strip(" \"'*.,;")
+    definition = parts[1] if len(parts) > 1 else ""
+
+    if _CATCH_ALL_LABEL.match(label):
+        return "yes"
+    # "Other/Misc", "Other or unclear": every piece, or only some of them
+    pieces = [x.strip() for x in re.split(r"\s*[/,;|&]\s*|\s+(?:or|and)\s+", label) if x.strip()]
+    hits = [bool(_CATCH_ALL_LABEL.match(x)) for x in pieces]
+    if len(pieces) > 1 and all(hits):
+        return "yes"
+    if len(pieces) > 1 and any(hits):
+        return "maybe"
+    short = len(label.split()) <= _MAX_EDGE_WORDS
+    if short and _OTHER_AT_EDGE.search(label) and not _NOT_RESIDUAL.search(label):
+        return "maybe"
+    if _CATCH_ALL_DEFINITION.search(definition):
+        return "maybe"
+    # A label that is itself a sentence: "Responses that do not fit any other category"
+    if _CATCH_ALL_DEFINITION.search(label):
+        return "maybe"
+    return "no"
+
+
+# Clear catch-alls that still are not where an off-list answer belongs.
+_NOT_A_DESTINATION = re.compile(
+    r"^(?:neutral|ambiguous|unclear|not clear|unknown|n/?a|not applicable|"
+    r"un(?:coded|codeable|codable|classifiable|categori[sz]able)|"
+    r"not (?:codeable|codable|classifiable|categori[sz]able))\b",
+    re.IGNORECASE,
+)
+
+
+def none_may_apply_line(categories_str: str) -> str:
+    """The line that follows the category list in multi-label prompts.
+
+    categories_str is the numbered list as it appears in the prompt. When the list
+    has an "Other"-type category, the line sends the model there by number, so it
+    works whatever the user called it:
+        None of the categories may apply. If none do, assign category 7 (Other).
+    Otherwise it is only the first sentence.
+    """
+    for number, text in re.findall(r"^\s*(\d+)\. (.+)$", categories_str, flags=re.MULTILINE):
+        label = re.split(r"\s*[:：(]", text, maxsplit=1)[0].strip()
+        if _catch_all_verdict(text) == "yes" and not _NOT_A_DESTINATION.match(label):
+            return f"{NONE_MAY_APPLY_LINE} If none do, assign category {number} ({label})."
+    return NONE_MAY_APPLY_LINE
+
+
+def _heuristic_check(categories: list) -> bool:
+    """Fast, free check: True if any category is clearly a catch-all."""
+    return any(_catch_all_verdict(c) == "yes" for c in categories)
+
+
+# The category added when a list has no catch-all. The text version is the one
+# tested in docs/prompt-design.md.
+OTHER_LABEL = "Other"
+OTHER_CATEGORY_TEXT = (
+    "Other: the response mentions something not covered by the categories above."
+)
+_YES_NO = re.compile(r"^(?:yes|no|true|false|present|absent)\b[^\w]*$", re.IGNORECASE)
+
+
+def resolve_other_category(categories, add_other="auto", is_text=True) -> list:
+    """Return `categories`, with an "Other" category appended if add_other calls for it.
+
+    add_other:
+        "auto"   - add unless a catch-all is present or might be. Also skips a
+                   single category and yes/no lists, where "Other" has no meaning.
+        True     - add unless a catch-all is clearly present.
+        "prompt" - ask, unless a catch-all is clearly present.
+        False    - never add.
+        None     - the default, "auto". Lets wrappers pass the argument on
+                   without naming a default of their own.
+    Never calls a model. Prints what it did whenever it adds, or holds back.
+    classify() returns the added category's column only for True and "prompt".
+    """
+    if add_other is None:
+        add_other = "auto"
+    if add_other not in ("auto", "prompt", True, False):
+        raise ValueError(
+            f"add_other must be \"auto\", True, False or \"prompt\", got {add_other!r}")
+    if not add_other or not categories or categories == "auto":
+        return categories
+    if _heuristic_check(categories):
+        return categories
+    other = OTHER_CATEGORY_TEXT if is_text else OTHER_LABEL
+
+    if add_other == "prompt":
+        print(
+            "\n[CatLLM] It looks like your categories may not include a catch-all\n"
+            "  'Other' option. Adding one can improve accuracy by giving the\n"
+            "  model an outlet for ambiguous responses instead of forcing them\n"
+            "  into ill-fitting categories.\n"
+            "  (If you already have a catch-all under a different name, choose 'n'.)\n"
+        )
+        try:
+            answer = input("  Add 'Other' to your categories? (Y/n): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = "n"
+        if answer not in ("", "y", "yes"):
+            print("  -> Keeping original categories.\n")
+            return categories
+    elif add_other == "auto":
+        if len(categories) < 2 or all(_YES_NO.match(str(c).strip()) for c in categories):
+            return categories
+        maybe = [str(c) for c in categories if _catch_all_verdict(c) == "maybe"]
+        if maybe:
+            print(
+                f"[CatLLM] Did not add an 'Other' category: {maybe[0][:80]!r} may already "
+                f"be a catch-all. Set add_other=True to add one, or False to silence this."
+            )
+            return categories
+
+    out = list(categories) + [other]
+    if add_other == "auto":
+        print(
+            f"[CatLLM] No catch-all category found, so the model is also offered {other!r}. "
+            f"Set add_other=True to get its column in the output, or False to leave it out "
+            f"of the prompt."
+        )
+    else:
+        print(f"[CatLLM] Added category {len(out)}: {other!r}.")
+    return out
+
+
+def drop_extra_category_columns(df, n_categories: int):
+    """Drop category_N* columns numbered above n_categories."""
+    extra = [c for c in df.columns
+             if (m := re.match(r"category_(\d+)(?:_|$)", str(c))) and int(m.group(1)) > n_categories]
+    return df.drop(columns=extra) if extra else df
+
 
 # Top-tier model per provider for the LLM fallback
 _TOP_TIER_MODELS = {
@@ -58,36 +219,6 @@ _TOP_TIER_MODELS = {
     "perplexity": "sonar-pro",
     "huggingface": "meta-llama/Llama-3.3-70B-Instruct",
 }
-
-
-def _heuristic_check(categories: list) -> bool:
-    """
-    Fast, free check for common "Other" category patterns.
-
-    Uses a two-tier approach to avoid false positives:
-      - Tier 1 (anchored): matches at any length — the pattern is specific enough
-        (e.g. exact "Other", "N/A", or "Other: …" label prefix).
-      - Tier 2 (phrase): only matches short categories (≤ _MAX_HEURISTIC_WORDS words).
-        Phrases like "does not fit" are catch-alls when they ARE the category, but
-        not when embedded in longer descriptions ("Does not fit the clinical profile").
-
-    Returns True if any category matches a known catch-all pattern.
-    """
-    for cat in categories:
-        cat_str = str(cat).strip()
-
-        # Tier 1: anchored patterns — safe at any length
-        for pattern in _ANCHORED_PATTERNS:
-            if pattern.search(cat_str):
-                return True
-
-        # Tier 2: phrase patterns — only for short categories
-        if len(cat_str.split()) <= _MAX_HEURISTIC_WORDS:
-            for pattern in _SHORT_ONLY_PATTERNS:
-                if pattern.search(cat_str):
-                    return True
-
-    return False
 
 
 def _llm_check(categories: list, api_key: str, model: str, provider: str) -> bool:
@@ -159,8 +290,8 @@ def has_other_category(
     Detect whether a list of categories contains a catch-all / "Other" category.
 
     Uses a two-stage approach:
-      1. **Heuristic** (free, instant) — checks for common patterns like "Other",
-         "None of the above", "Miscellaneous", etc.
+      1. **Rules** (free, instant) — checks each label for a clear catch-all like
+         "Other", "Other reasons", "None of the above" or "Miscellaneous".
       2. **LLM fallback** (1 API call) — if the heuristic finds nothing and an
          ``api_key`` is provided, asks an LLM to judge whether a catch-all exists.
 

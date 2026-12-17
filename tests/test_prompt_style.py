@@ -1,4 +1,4 @@
-"""prompt_style: the current template is unchanged, and "catllm_0.0.97"
+"""prompt_style: the current template's exact wording, and "catllm_0.0.97"
 renders cat-llm 0.0.97's survey wording (without its stray indentation)."""
 
 import functools
@@ -21,13 +21,14 @@ def _content(**kw):
     return msgs[-1]["content"]
 
 
-def test_current_template_unchanged():
+def test_current_template():
     ctx = build_context_line("Why did you move?")
     assert ctx == "Context: Why did you move?."
     assert _content(survey_question_context=ctx) == (
         "Context: Why did you move?.\n"
         'Categorize this text response "moved in with my wife" into the following categories that apply:\n'
         "1. Partner/Spouse\n2. Financial\n"
+        "None of the categories may apply.\n"
         "\n"
         'Provide your answer in JSON format where the category number is the key and "1" if present, "0" if not.'
     )
@@ -44,6 +45,51 @@ def test_legacy_template_matches_0_0_97_wording():
         "Provide your work in JSON format where the number belonging to each category is the key "
         "and a 1 if the category is present and a 0 if it is not present as key values."
     )
+
+
+def test_none_may_apply_line_scope():
+    line = "None of the categories may apply."
+    assert _content(chain_of_thought=True).count(line) == 1
+    assert line not in _content(multi_label=False)
+    assert line not in _content(prompt_style="catllm_0.0.97")
+    assert line not in _content(prompt_style="catllm_0.0.97", chain_of_thought=True)
+    assert line not in _content(prompt_style="survey", multi_label=False)
+
+
+@pytest.mark.parametrize("cot", [False, True])
+def test_survey_style_is_0_0_97_plus_the_none_line(cot):
+    ctx = build_context_line("Why did you move?", "survey")
+    assert ctx == build_context_line("Why did you move?", "catllm_0.0.97")
+    new = _content(survey_question_context=ctx, prompt_style="survey", chain_of_thought=cot)
+    old = _content(survey_question_context=ctx, prompt_style="catllm_0.0.97", chain_of_thought=cot)
+    assert new == old.replace(CATS + "\n", CATS + "\nNone of the categories may apply.\n")
+    assert new != old
+
+
+@pytest.mark.parametrize("chunked", [{}, {"categories_per_call": 2}])
+@pytest.mark.parametrize("style,noun,has_line", [
+    ("current", "text responses", True),
+    ("survey", "survey responses", True),
+    ("catllm_0.0.97", "survey responses", False),
+])
+def test_verification_task_matches_the_style(style, noun, has_line, chunked):
+    """The task restated to chain-of-verification uses the style's wording."""
+    import catstack
+    sent = []
+
+    def fake_complete(self, messages, **kw):
+        sent.append(messages[-1]["content"])
+        return '{"1":"1","2":"0"}', None
+
+    with patch("cat_stack._providers.UnifiedLLMClient.complete", fake_complete):
+        catstack.classify(input_data=["moved in with my wife"],
+                          categories=["Partner", "Money", "Job", "School"],
+                          api_key="k", user_model="gpt-4o-mini", prompt_style=style,
+                          chain_of_verification=True, check_verbosity=False,
+                          add_other=False, **chunked)
+    tasks = [m for m in sent if f"Categorize {noun} into the following categories" in m]
+    assert tasks
+    assert all(("None of the categories may apply." in m) == has_line for m in tasks)
 
 
 def test_legacy_chain_of_thought_json_line():
@@ -67,7 +113,7 @@ def test_empty_question_gives_no_context_line():
 
 
 def test_unknown_style_rejected():
-    assert PROMPT_STYLES == ("current", "catllm_0.0.97")
+    assert PROMPT_STYLES == ("current", "survey", "catllm_0.0.97")
     with pytest.raises(ValueError):
         check_prompt_style("legacy")
     with pytest.raises(ValueError):
@@ -165,3 +211,16 @@ def test_sync_path_sends_legacy_prompt():
     assert p.startswith("A respondent was asked: Why did you move?.\n")
     assert 'Categorize this survey response "moved in with my wife"' in p
     assert p.endswith("a 0 if it is not present as key values.")
+
+
+def test_design_document_shows_the_default_survey_prompt():
+    """docs/prompt-design.md justifies each line, so its copy must stay current."""
+    from pathlib import Path
+    from catstack._category_analysis import OTHER_CATEGORY_TEXT
+    doc = Path(__file__).resolve().parents[1].joinpath("docs/prompt-design.md").read_text()
+    prompt = build_text_classification_prompt(
+        response_text="{response}", prompt_style="survey",
+        categories_str="1. {category 1}\n2. {category 2}\n3. " + OTHER_CATEGORY_TEXT,
+        survey_question_context=build_context_line("{question}", "survey"),
+        examples_text="{examples, if any}")[-1]["content"]
+    assert prompt in doc

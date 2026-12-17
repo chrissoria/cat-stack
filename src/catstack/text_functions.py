@@ -114,6 +114,10 @@ def _get_stepback_insight(model_source, stepback, api_key, user_model, creativit
 # JSON Schema Functions
 # =============================================================================
 
+# Tells the model that all zeros is a valid multi-label answer.
+NONE_MAY_APPLY_LINE = "None of the categories may apply."
+
+
 def build_json_schema(categories: list, include_additional_properties: bool = True) -> dict:
     """Build a JSON schema for the classification output.
 
@@ -1152,6 +1156,9 @@ def multi_class(
         print(f"  {i}. {cat}")
     print()
 
+    from ._category_analysis import none_may_apply_line
+    none_line = none_may_apply_line(categories_str)
+
     # Build prompt template
     def build_prompt(response_text: str) -> tuple:
         """Build the classification prompt for a single response.
@@ -1164,6 +1171,7 @@ def multi_class(
 
 Categorize this text response "{response_text}" into the following categories that apply:
 {categories_str}
+{none_line}
 
 Let's think step by step:
 1. First, identify the main themes mentioned in the response
@@ -1177,6 +1185,7 @@ Provide your answer in JSON format where the category number is the key and "1" 
             user_prompt = f"""{survey_question_context}
 Categorize this text response "{response_text}" into the following categories that apply:
 {categories_str}
+{none_line}
 {examples_text}
 Provide your answer in JSON format where the category number is the key and "1" if present, "0" if not."""
 

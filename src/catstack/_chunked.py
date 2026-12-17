@@ -22,7 +22,7 @@ from .text_functions import (
     validate_classification_json,
     ollama_two_step_classify,
 )
-from ._category_analysis import has_other_category
+from ._category_analysis import has_other_category, none_may_apply_line
 
 
 def run_chunked_classification(
@@ -120,17 +120,21 @@ def run_chunked_classification(
         chunk_cove_task = ""
         if chain_of_verification:
             # the prompt style rides on build_text_prompt_fn (a functools.partial)
-            legacy = getattr(build_text_prompt_fn, "keywords", {}).get("prompt_style") == "catllm_0.0.97"
+            from .text_functions_ensemble import (
+                _LEGACY_JSON_LINE, _SURVEY_STYLES, says_none_may_apply)
+            prompt_style = getattr(build_text_prompt_fn, "keywords", {}).get("prompt_style", "current")
+            survey_style = prompt_style in _SURVEY_STYLES
             if multi_label:
                 cove_categorize = "into the following categories"
                 cove_json = 'Provide your answer in JSON format where the category number is the key and "1" if present, "0" if not.'
-                if legacy:
-                    from .text_functions_ensemble import _LEGACY_JSON_LINE
+                if survey_style:
                     cove_json = _LEGACY_JSON_LINE
+                if says_none_may_apply(prompt_style):
+                    cove_json = f"{none_may_apply_line(chunk_categories_str)}\n{cove_json}"
             else:
                 cove_categorize = "into the single most appropriate category"
                 cove_json = 'Provide your answer in JSON format where the category number is the key. Assign "1" to the single best matching category and "0" to all others.'
-            cove_noun = "survey responses" if legacy else "text responses"
+            cove_noun = "survey responses" if survey_style else "text responses"
             chunk_cove_task = f"""{survey_question_context}
 Categorize {cove_noun} {cove_categorize}:
 {chunk_categories_str}

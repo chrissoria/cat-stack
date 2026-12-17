@@ -5,6 +5,7 @@ This module provides unified classification for text, image, and PDF inputs,
 supporting both single-model and multi-model (ensemble) classification.
 """
 
+import os
 import math
 import threading
 import warnings
@@ -28,7 +29,11 @@ from ._providers import (
 )
 
 # Category analysis
-from ._category_analysis import has_other_category, check_category_verbosity
+from ._category_analysis import (
+    check_category_verbosity,
+    drop_extra_category_columns,
+    resolve_other_category,
+)
 
 # Import the implementation functions from existing modules
 from .text_functions_ensemble import (
@@ -134,6 +139,15 @@ def _maybe_print_batch_nudge(
     )
 
 
+def _is_text_input(input_data) -> bool:
+    """False for image and PDF inputs; True for text and when detection fails."""
+    from .text_functions_ensemble import _detect_input_type
+    try:
+        return _detect_input_type(input_data) not in ("image", "pdf")
+    except Exception:
+        return True
+
+
 def classify(
     input_data,
     categories,
@@ -185,7 +199,7 @@ def classify(
     row_delay: float = 0.0,
     pdf_dpi: int = 150,
     auto_download: bool = False,
-    add_other = "prompt",
+    add_other: Union[str, bool] = "auto",
     check_verbosity: bool = True,
     json_formatter: Optional[bool] = None,
     two_step_classify: Optional[bool] = None,
@@ -337,10 +351,19 @@ def classify(
         add_other (str or bool): Controls auto-addition of an "Other" catch-all
             category when none is detected. An "Other" category improves accuracy
             by preventing the model from forcing ambiguous responses into
-            ill-fitting categories.
-            - "prompt" (default): Ask the user to accept or reject the suggestion.
-            - True: Silently add "Other" without prompting.
+            ill-fitting categories. Detection uses fixed rules, not a model.
+            - "auto" (default): Offer the model "Other" unless the list has a
+              catch-all or something that might be one ("Other housing
+              reasons"). Its column is not returned or saved, so the output has
+              your categories only; a row the model put only in "Other" is all
+              zeros. Skips
+              single-category and yes/no lists, and
+              prompt_style="catllm_0.0.97", which reproduces older runs.
+            - True: Add one unless the list clearly has a catch-all, and return
+              it as the last category column.
+            - "prompt": Ask. If accepted, works like True.
             - False: Never add "Other".
+            - None: Same as "auto".
         check_verbosity (bool): Check whether each category has a description
             and examples (1 API call). Verbose categories with descriptions and
             examples significantly improve classification accuracy over bare
@@ -424,10 +447,15 @@ def classify(
             context_prompt when provided. Default "".
         prompt_style (str): Wording of the text-classification prompt.
             - "current" (default): 'Context: {description}.' and
-              'Categorize this text response ...'.
+              'Categorize this text response ...'. Multi-label prompts add
+              'None of the categories may apply.' after the category list,
+              and, when there is an "Other", 'If none do, assign category N
+              (Other).'
             - "catllm_0.0.97": the survey template of cat-llm 0.0.97,
               'A respondent was asked: {description}.' and 'Categorize this
               survey response ...', with that version's JSON instruction.
+            - "survey": "catllm_0.0.97" plus the same "None of the
+              categories may apply" line (multi-label only).
               cat-survey passes this by default.
         prompt_tune (bool or int): Run automatic prompt optimization before the
             full classification. Classifies a small sample, opens a browser UI
@@ -480,34 +508,19 @@ def classify(
         # Single model mode - build models list from individual params
         models = [(user_model, model_source, api_key)]
 
-    # Auto-append "Other" catch-all category if missing
-    if add_other and categories and categories != "auto":
-        if not has_other_category(categories):
-            if add_other == "prompt":
-                print(
-                    "\n[CatLLM] It looks like your categories may not include a catch-all\n"
-                    "  'Other' option. Adding one can improve accuracy by giving the\n"
-                    "  model an outlet for ambiguous responses instead of forcing them\n"
-                    "  into ill-fitting categories.\n"
-                    "  (If you already have a catch-all under a different name, choose 'n'.)\n"
-                )
-                try:
-                    answer = input("  Add 'Other' to your categories? (Y/n): ").strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    answer = "n"
-                if answer in ("", "y", "yes"):
-                    categories = list(categories) + ["Other"]
-                    print(f"  -> Categories are now: {categories}\n")
-                else:
-                    print("  -> Keeping original categories.\n")
-            else:
-                # add_other=True — silently add
-                categories = list(categories) + ["Other"]
-                print(
-                    f"[CatLLM] Auto-added 'Other' catch-all category. "
-                    f"Categories are now: {categories}  "
-                    f"(set add_other=False to disable)"
-                )
+    # Categories whose columns are returned: the user's own, unless they asked
+    # for "Other" (add_other=True, or accepted at the prompt). None = all.
+    _n_output = None
+    if categories and categories != "auto":
+        _n_output = len(categories)
+
+    # Append an "Other" category if the list has no catch-all. The automatic
+    # default leaves "catllm_0.0.97" runs alone: that style reproduces old runs.
+    if not (add_other in (None, "auto") and prompt_style == "catllm_0.0.97"):
+        categories = resolve_other_category(
+            categories, add_other, is_text=_is_text_input(input_data))
+    if add_other is True or add_other == "prompt":
+        _n_output = None
 
     # Check category verbosity (1 API call)
     if check_verbosity and categories and categories != "auto":
@@ -882,14 +895,23 @@ def classify(
             print("[CatLLM] Continuing without embedding scores.")
 
     # Helper: apply embedding scores to a result DataFrame if enabled
-    def _maybe_apply_embeddings(result):
+    # and leave out the column of an "Other" the user did not ask for
+    def _finish(result):
+        import pandas as _pd
+        is_df = isinstance(result, _pd.DataFrame)
+        if is_df and _n_output is not None:
+            trimmed = drop_extra_category_columns(result, _n_output)
+            if filename and len(trimmed.columns) < len(result.columns):
+                # the engine has already written the file with every column
+                path = os.path.join(save_directory, filename) if save_directory else filename
+                trimmed.to_csv(path, index=False)
+            result = trimmed
         if _embedding_state is None:
             return result
         from ._embeddings import apply_embedding_scores
-        import pandas as _pd
-        if isinstance(result, _pd.DataFrame):
+        if is_df:
             return apply_embedding_scores(
-                result, categories, _embedding_state["model"],
+                result, categories[:_n_output], _embedding_state["model"],
                 _embedding_state["category_descriptions"],
             )
         return result
@@ -1063,7 +1085,7 @@ def classify(
                 fail_strategy=fail_strategy,
                 **({"test": True} if test else {}),
             )
-            return _maybe_apply_embeddings(result)
+            return _finish(result)
 
         # Ensemble batch path: one job per model, run concurrently
         print(
@@ -1103,7 +1125,7 @@ def classify(
             batch_timeout=batch_timeout,
             **({"test": True} if test else {}),
         )
-        return _maybe_apply_embeddings(result)
+        return _finish(result)
 
     result = classify_ensemble(
         input_data=input_data,
@@ -1155,4 +1177,4 @@ def classify(
         prompt_style=prompt_style,
         **({"test": True} if test else {}),
     )
-    return _maybe_apply_embeddings(result)
+    return _finish(result)

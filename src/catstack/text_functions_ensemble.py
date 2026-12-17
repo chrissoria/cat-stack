@@ -54,6 +54,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional, Callable, Union
 
 from ._utils import _extract_balanced_json, classification_reply_is_usable
+from ._category_analysis import none_may_apply_line
 from ._providers import _require_agent_sign_in
 from .text_functions import (
     UnifiedLLMClient,
@@ -1232,13 +1233,27 @@ def run_chain_of_verification(
 # Text-Specific Functions (swap these for image classification)
 # =============================================================================
 
+# The reason and evidence for each line are in docs/prompt-design.md; update it
+# when the wording changes.
 # Prompt wording for text classification. "current" is cat-stack's
 # domain-neutral template ("Context: ..." / "text response"). "catllm_0.0.97"
 # is the survey template of cat-llm 0.0.97, the version behind the JSSAM
 # survey-coding results, with that version's JSON line; it drops 0.0.97's
 # stray indentation (an artifact of backslash line continuations) and keeps
-# cat-stack's line breaks. cat-survey uses "catllm_0.0.97" by default.
-PROMPT_STYLES = ("current", "catllm_0.0.97")
+# cat-stack's line breaks. "survey" is "catllm_0.0.97" plus
+# none_may_apply_line(); cat-survey uses it by default.
+PROMPT_STYLES = ("current", "survey", "catllm_0.0.97")
+# Styles worded for survey responses, with 0.0.97's JSON line.
+_SURVEY_STYLES = ("survey", "catllm_0.0.97")
+
+
+def says_none_may_apply(prompt_style: str) -> bool:
+    """Whether multi-label prompts in this style carry none_may_apply_line() after
+    the category list. Not "catllm_0.0.97", which reproduces a released
+    version's wording. Single-label prompts never carry it."""
+    return prompt_style != "catllm_0.0.97"
+
+
 _LEGACY_JSON_LINE = (
     "Provide your work in JSON format where the number belonging to each "
     "category is the key and a 1 if the category is present and a 0 if it is "
@@ -1283,12 +1298,12 @@ def build_context_line(survey_question: str, prompt_style: str = "current") -> s
     """The line that opens the classification prompt.
 
     "current":       'Context: {survey_question}.'
-    "catllm_0.0.97": 'A respondent was asked: {survey_question}.'
+    "survey", "catllm_0.0.97": 'A respondent was asked: {survey_question}.'
     Empty when survey_question is empty.
     """
     if not survey_question:
         return ""
-    if check_prompt_style(prompt_style) == "catllm_0.0.97":
+    if check_prompt_style(prompt_style) in _SURVEY_STYLES:
         return f"A respondent was asked: {survey_question}."
     return f"Context: {survey_question}."
 
@@ -1325,16 +1340,16 @@ def build_text_classification_prompt(
         model_name: Current model name (for step-back lookup)
         system_prompt: Custom system-level instruction to prepend (e.g. from
             prompt_tune()). Takes precedence over context_prompt when provided.
-        prompt_style: "current" or "catllm_0.0.97" (see PROMPT_STYLES). The
-            legacy style says "survey response" and uses 0.0.97's JSON line;
+        prompt_style: One of PROMPT_STYLES. "survey" and "catllm_0.0.97"
+            say "survey response" and use 0.0.97's JSON line;
             survey_question_context should come from build_context_line()
             with the same style.
 
     Returns:
         List of message dicts for the LLM
     """
-    legacy = check_prompt_style(prompt_style) == "catllm_0.0.97"
-    response_noun = "survey response" if legacy else "text response"
+    survey_style = check_prompt_style(prompt_style) in _SURVEY_STYLES
+    response_noun = "survey response" if survey_style else "text response"
     if multi_label:
         categorize_instruction = 'into the following categories that apply'
         json_instruction = 'Provide your answer in JSON format where the category number is the key and "1" if present, "0" if not.'
@@ -1343,8 +1358,11 @@ def build_text_classification_prompt(
         categorize_instruction = 'into the single most appropriate category'
         json_instruction = 'Provide your answer in JSON format where the category number is the key. Assign "1" to the single best matching category and "0" to all others.'
         cot_step3 = 'assign 1 to the single best matching category and 0 to all others'
-    if legacy and multi_label:
+    if survey_style and multi_label:
         json_instruction = _LEGACY_COT_JSON_LINE if chain_of_thought else _LEGACY_JSON_LINE
+
+    if multi_label and says_none_may_apply(prompt_style):
+        categories_str = f"{categories_str}\n{none_may_apply_line(categories_str)}"
 
     if chain_of_thought:
         user_prompt = f"""{survey_question_context}
@@ -2587,7 +2605,7 @@ def classify_ensemble(
     input_type: str = "auto",
     # Custom system prompt (e.g. from prompt_tune())
     system_prompt: str = "",
-    # Prompt wording: "current" or "catllm_0.0.97" (see PROMPT_STYLES)
+    # Prompt wording: see PROMPT_STYLES
     prompt_style: str = "current",
     # Diagnostic: keep each model's raw reply per row (see _raw_capture.py)
     test: bool = False,
@@ -2965,12 +2983,14 @@ def classify_ensemble(
         if multi_label:
             cove_categorize = "into the following categories"
             cove_json = 'Provide your answer in JSON format where the category number is the key and "1" if present, "0" if not.'
-            if prompt_style == "catllm_0.0.97":
+            if prompt_style in _SURVEY_STYLES:
                 cove_json = _LEGACY_JSON_LINE
+            if says_none_may_apply(prompt_style):
+                cove_json = f"{none_may_apply_line(categories_str)}\n{cove_json}"
         else:
             cove_categorize = "into the single most appropriate category"
             cove_json = 'Provide your answer in JSON format where the category number is the key. Assign "1" to the single best matching category and "0" to all others.'
-        cove_noun = "survey responses" if prompt_style == "catllm_0.0.97" else "text responses"
+        cove_noun = "survey responses" if prompt_style in _SURVEY_STYLES else "text responses"
         cove_original_task = f"""{survey_question_context}
 Categorize {cove_noun} {cove_categorize}:
 {categories_str}

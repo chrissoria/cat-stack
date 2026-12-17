@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-16
+
+### Added
+- **`docs/prompt-design.md`**: the reason for every line of the default prompt, how
+  well each is tested, and what is untested.
+- **`prompt_style="survey"`**: the `catllm_0.0.97` survey wording plus `None of
+  the categories may apply.` after the category list. cat-survey sends it by
+  default from 0.5.0. `catllm_0.0.97` still reproduces 0.0.97's wording.
+
+### Changed
+- **`classify()` and `prompt_tune()` offer the model an "Other" category by
+  default** (`add_other="auto"`, was `"prompt"`). When the list has no catch-all,
+  the prompt ends with `Other: the response mentions something not covered by the
+  categories above.` (plain `Other` for images and PDFs). **Its column is not
+  returned or saved**, so the output still has your categories only, and a row the
+  model put only in "Other" is all zeros. `add_other=True` returns the column;
+  `False` leaves "Other" out of the prompt. It no longer asks, so scripts and
+  non-interactive runs behave the same. Nothing is added for a single category, a
+  yes/no list, or `prompt_style="catllm_0.0.97"`. `add_other=None` now means the
+  default (it used to mean never), so the domain packages pass it on.
+- **The "none may apply" line points to "Other".** When the list has an "Other"
+  category, the user's or the added one, the line continues `If none do, assign
+  category 7 (Other).`, naming its number and label.
+  **Tested 2026-12-16** on 150 answers to each of two survey questions with Gemini
+  2.5 Flash and Qwen 3: against the 0.0.97 prompt, "Other" plus this line cut false
+  positives by 29% (408 to 290; the "none may apply" line alone, 17%) and raised
+  missed codes from 88 to 107. Accuracy rose in all four question-model pairs and
+  macro F1 in three. Use `add_other=False` if missed codes matter more.
+- With `categories_per_call`, the "Other" column the engine adds for chunks is
+  likewise returned only with `add_other=True`.
+- **Catch-all detection recognises more labels.** Fixed rules, no
+  model call, now recognise labels such as "Other reasons", "Something else",
+  "Uncodeable" and "Otro". With `"auto"`, a label that only might be a catch-all
+  ("Other housing reasons") also stops the addition, with a printed note;
+  `add_other=True` adds one anyway. `has_other_category()` uses the same rules.
+- **The default text prompt now tells the model that no category may apply.**
+  Multi-label prompts in `prompt_style="current"` add the line `None of the
+  categories may apply.` after the category list, including the chain-of-thought,
+  chunked and chain-of-verification variants and the older `multi_class()`.
+  Expect fewer 1s than earlier versions give. In a test on two survey questions
+  with Gemini 2.5 Flash and Qwen 3 (cat-llm 0.0.97's prompt, 2026-12-14), the line
+  cut false positives by 11-17%. Unchanged: single-label prompts,
+  `prompt_style="catllm_0.0.97"`, and the image and PDF prompts.
+
+### Fixed
+- **GPT-5.2 gets `reasoning_effort="none"` at `thinking_budget=0`.** It rejects
+  `"minimal"`. Applies to the base model and its dated snapshots.
+
 ## [2.8.2] - 2026-10-30
 
 ### Fixed

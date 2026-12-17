@@ -75,6 +75,8 @@ cat.classify(
 )
 ```
 
+The reason and the evidence for each line of the default prompt are in [docs/prompt-design.md](https://github.com/chrissoria/cat-stack/blob/main/docs/prompt-design.md).
+
 ### `prompt_tune()`
 Standalone automatic prompt optimization. Iteratively refines classification prompts using user feedback — classify a sample, correct mistakes in the browser, and let the LLM generate targeted per-category instructions.
 
